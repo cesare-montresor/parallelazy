@@ -4,6 +4,7 @@ import gc
 import logging
 import time
 from collections import OrderedDict, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
 from typing import Any
@@ -291,9 +292,9 @@ class IpcEventCuda:
     _ack_seq: torch.Tensor | None = None
     _seq: int = 0
 
-    def record(self) -> None:
-        """Record the ready event on the producer's current CUDA stream."""
-        self.ready.record()
+    def record(self, stream: cuda.Stream | None = None) -> None:
+        """Record the ready event on ``stream`` (or the producer's current CUDA stream)."""
+        self.ready.record(stream)
 
     def wait(self) -> None:
         """Block until the producer's ready event has completed."""
@@ -419,3 +420,135 @@ class IpcEventPoolManaged:
                 return False
             time.sleep(poll_s)
         return True
+
+
+class KeyedIpcEventPool:
+    """Per-key manager of :class:`IpcEventPoolManaged` instances with in-flight
+    tensor retention and unified draining.
+
+    Typical usage in a GPU producer plugin publishing tensors across multiple
+    logical streams/keys (e.g., layer IDs)::
+
+        pools = KeyedIpcEventPool(size=8, stale_after_s=30.0)
+        with torch.cuda.stream(forward_stream):
+            out = compute(...)
+            ready = pools.record(layer_id, out)
+        self.topic_publish("scores", {"layer_id": layer_id, "scores": out, "ready": ready})
+        ...
+        pools.drain(timeout=30.0, synchronize=True)
+
+    Retaining references to published tensors until ``event.is_cleared()`` ensures
+    the producer does not free CUDA storage before the consumer finishes reading it.
+    """
+
+    def __init__(
+        self,
+        size: int = 8,
+        stale_after_s: float = 30.0,
+        *,
+        pool_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        if size < 1:
+            raise ValueError(f"size must be >= 1, got {size}")
+        self.size = size
+        self.stale_after_s = stale_after_s
+        self._pool_factory: Callable[[], Any] = pool_factory or (
+            lambda: IpcEventPoolManaged(size=self.size, stale_after_s=self.stale_after_s)
+        )
+        self._pools: dict[str, Any] = {}
+        # Keyed by (pool_key, id(slot_ready_event)) so reclaiming/reusing a slot
+        # automatically drops superseded tensor references instead of leaking VRAM.
+        self._inflight: dict[tuple[str, int], tuple[tuple[Any, ...], Any]] = {}
+
+    def acquire(self, key: str) -> IpcEventCuda:
+        """Return an available :class:`IpcEventCuda` for ``key``, creating its pool lazily."""
+        pool = self._pools.get(key)
+        if pool is None:
+            pool = self._pool_factory()
+            self._pools[key] = pool
+        return pool.acquire(key)
+
+    def record(
+        self,
+        key: str,
+        *tensors: Any,
+        stream: cuda.Stream | None = None,
+    ) -> IpcEventCuda:
+        """Acquire a slot for ``key``, record its ready event, and retain ``tensors``
+        until the consumer clears the event (or the slot is reclaimed)."""
+        event = self.acquire(key)
+        if stream is not None:
+            event.record(stream)
+        else:
+            event.record()
+        self.collect_cleared()
+        slot_key = (key, id(getattr(event, "ready", event)))
+        if tensors:
+            self._inflight[slot_key] = (tensors, event)
+        else:
+            self._inflight.pop(slot_key, None)
+        return event
+
+    def collect_cleared(self) -> int:
+        """Release retained references whose events have been cleared.
+
+        Returns the number of still-inflight entries.
+        """
+        if self._inflight:
+            cleared_keys = [
+                slot_key
+                for slot_key, (_objs, ev) in self._inflight.items()
+                if ev.is_cleared()
+            ]
+            for slot_key in cleared_keys:
+                del self._inflight[slot_key]
+        return len(self._inflight)
+
+    def has_busy(self) -> bool:
+        """Return ``True`` if any managed key pool currently has unacknowledged slots."""
+        return any(pool.has_busy() for pool in self._pools.values())
+
+    def drain(
+        self,
+        timeout: float = 30.0,
+        poll_s: float = 0.005,
+        *,
+        synchronize: bool = False,
+    ) -> bool:
+        """Wait for all key pools to become free within a shared ``timeout``.
+
+        Args:
+            timeout: Total time budget across all keys in seconds.
+            poll_s: Polling interval passed to each pool's ``wait_all_free()``.
+            synchronize: If ``True`` and CUDA is initialized, call
+                ``torch.cuda.synchronize()`` after draining.
+
+        Returns:
+            ``True`` if every pool drained before ``timeout``, ``False`` otherwise.
+        """
+        deadline = time.monotonic() + timeout
+        all_drained = True
+        for key, pool in list(self._pools.items()):
+            remaining = max(0.0, deadline - time.monotonic())
+            if not pool.wait_all_free(timeout=remaining, poll_s=poll_s):
+                logger.warning("KeyedIpcEventPool drain timed out on key %r", key)
+                all_drained = False
+
+        if all_drained:
+            self._inflight.clear()
+        else:
+            self.collect_cleared()
+
+        if synchronize and cuda.is_initialized():
+            cuda.synchronize()
+        return all_drained
+
+    @property
+    def inflight_count(self) -> int:
+        """Number of currently retained tensor bundles awaiting consumer clear."""
+        return len(self._inflight)
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        """Keys for which an event pool has been created."""
+        return tuple(self._pools.keys())

@@ -1,5 +1,5 @@
 ## Keeping this file current
-Last synced: 25dcb969bdeee3b31f1b2b1277e0e6d09f1285aa
+Last synced: bae015ae05e36cdb47fb8a68578c179529f62152
 
 At the start of every session:
 1. Find commits since the last sync: `git log --oneline <Last synced hash>..HEAD`
@@ -41,7 +41,7 @@ At the end of every session:
   VS Code, avoiding a separately pinned debugpy version for this integration.
 
 ## Directory map
-- `parallelazy/`: public API plus manager, worker, protocol, transport, logging, and monitor.
+- `parallelazy/`: public API plus manager, worker, protocol, transport, concurrency, logging, and monitor.
 - `tests/`: `unittest` coverage for lifecycle, logging, monitoring, and CUDA IPC.
 - `examples/`: runnable end-to-end plugin examples; invoke as modules from repo root.
 - `docs/`: user-facing setup, concepts, API, examples, monitoring, and troubleshooting.
@@ -66,14 +66,17 @@ At the end of every session:
 - The manager owns the shared in-memory environment. Environment updates are dispatched
   asynchronously and delivered to worker subscribers in FIFO order; `env_subscribe()`
   delivers the initial value before subsequent updates, and `env_get()` distinguishes stored
-  `None` from unset keys.
+  `None` from unset keys. `Plugin.wait_for_env()` / `wait_for_env_all()` provide stop-aware
+  polling barriers without disturbing existing `env_subscribe()` callbacks.
 - Topics are live fan-out through per-subscriber pipe-backed queues with strict pipe
   ownership (subscriber owns read end; manager/publisher own write end) and single-publisher
   ownership per topic. No durable backlog or replay; register subscribers before publishing
-  if the first message matters.
+  if the first message matters. `KeyedCoalescingExecutor` provides fair, per-key
+  latest-value-wins backpressure for slow consumers.
 - `sanitize_for_ipc()` recursively handles containers (copy-on-write with cycle detection)
   and clones IPC-received or graph-pooled tensors before re-sharing; `mark_graph_output()`
-  marks compiled-graph outputs.
+  marks compiled-graph outputs. `KeyedIpcEventPool` manages per-key CUDA IPC event pools
+  with slot-bounded tensor retention and shared-deadline draining.
 - Monitoring is optional and read-only; topic backlog is measured as pending pipe bytes on
   the write end (`FIONREAD`), not by reading payloads. Process/GPU metrics depend on optional
   `monitoring` extras (`psutil`, `nvidia-ml-py`).
@@ -86,7 +89,7 @@ At the end of every session:
 
 ## Commands
 - Run example: `.venv/bin/python -m examples.example_quickstart` (verified).
-- Test: `.venv/bin/python -m unittest discover -s tests` (verified; 85 tests passed).
+- Test: `.venv/bin/python -m unittest discover -s tests` (verified; 102 tests passed).
 - Build distributions: `.venv/bin/python -m build` (verified).
 - Rebuild changelog: `./changelogs/changelog.sh` (`--check` verifies `CHANGELOG.md` is in sync).
 - Lint: `ruff check parallelazy tests` (configured in `pyproject.toml`).

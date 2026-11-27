@@ -28,6 +28,7 @@ from parallelazy.__main__ import (
     get_agent_guide_path,
     install_skill,
 )
+from parallelazy.concurrency import KeyedCoalescingExecutor
 from parallelazy.environment_manager import EnvironmentManager
 from parallelazy.plugin import Plugin, PluginDescriptor, PluginState
 from parallelazy.plugin_data import (
@@ -86,6 +87,7 @@ from parallelazy.plugin_rpc import (
 from parallelazy.plugin_transport import (
     IpcEventCuda,
     IpcEventPoolManaged,
+    KeyedIpcEventPool,
     mark_graph_output,
     sanitize_for_ipc,
 )
@@ -143,6 +145,8 @@ __all__ = [
     "PluginWorker",
     "IpcEventCuda",
     "IpcEventPoolManaged",
+    "KeyedIpcEventPool",
+    "KeyedCoalescingExecutor",
     "mark_graph_output",
     "sanitize_for_ipc",
     "is_debugpy_attached",

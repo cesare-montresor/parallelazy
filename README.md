@@ -30,10 +30,10 @@ Building multi-process Python pipelines—especially for ML, computer vision, an
 | | Capability | Details |
 | :-: | :--- | :--- |
 | 🧩 | **Spawn-Isolated Plugins** | Separate `load` → `start` → `stop` → `unload` lifecycle, parallel plugin loading, cooperative `wait_for_stop()`, and JSON-serializable `Plugin.Descriptor`s. |
-| 📡 | **Live Topic Pub/Sub** | Direct per-subscriber pipe-backed fan-out queues with strict pipe ownership and no external message broker. |
-| 🌍 | **Shared Environment** | Manager-owned key/value store with FIFO `env_subscribe()` notifications (initial value delivered before updates) and `None`-safe `env_get()`. |
+| 📡 | **Live Topic Pub/Sub** | Direct per-subscriber pipe-backed fan-out queues with strict pipe ownership, no external broker, and `KeyedCoalescingExecutor` for per-key latest-value-wins backpressure. |
+| 🌍 | **Shared Environment** | Manager-owned key/value store with FIFO `env_subscribe()` notifications, `None`-safe `env_get()`, and stop-aware `wait_for_env()` / `wait_for_env_all()` barriers. |
 | ⚡ | **Plugin-to-Plugin RPC** | Synchronous and async (`wait=False`) method calls between plugins, plus dynamic plugin orchestration from supervisor workers. |
-| 🔥 | **PyTorch & CUDA-Aware IPC** | Automatic recursive `sanitize_for_ipc()`, compiled/CUDA-graph output marking (`mark_graph_output()`), and managed CUDA event pools (`IpcEventPoolManaged`). |
+| 🔥 | **PyTorch & CUDA-Aware IPC** | Automatic recursive `sanitize_for_ipc()`, compiled/CUDA-graph output marking (`mark_graph_output()`), and managed CUDA event pools (`IpcEventPoolManaged`, `KeyedIpcEventPool`). |
 | 📊 | **Read-Only Pipeline Monitor** | Inspect pending topic pipe bytes (`FIONREAD`), CPU/RAM usage (`psutil`), and NVIDIA GPU metrics (`nvidia-ml-py`) without reading payloads. |
 | 📝 | **Correlated Run Logging** | Manager and worker logs share a single run ID with configurable `work_dir`/`log_dir`, or silent `write_logs=False` for tests. |
 | 🐛 | **VS Code Spawn Debugging** | Auto-attach `debugpy` to spawned worker processes via the companion [parallelazy-vscode](https://marketplace.visualstudio.com/items?itemName=CesareMontresor.parallelazy-vscode) extension. |

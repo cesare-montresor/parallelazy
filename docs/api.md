@@ -38,6 +38,8 @@ console_format=None)` changes the formats for this plugin worker only.
 - `env_get(name=None, default=None)` (distinguishes stored `None` from unset keys)
 - `env_subscribe(name, callback) -> bool`
 - `env_unsubscribe(name) -> bool`
+- `wait_for_env(name, predicate=None, *, timeout=None, poll_interval=0.05, default=None)` blocks cooperatively until `name` is set and matches `predicate` (default: `bool`), waking immediately on `stop()` without interfering with `env_subscribe()` on the same key.
+- `wait_for_env_all(names, predicate=None, *, timeout=None, poll_interval=0.05) -> dict[str, Any] | None` waits until every key in `names` satisfies `predicate` (single snapshot RPC per poll).
 - `plugin_call(plugin_id, method_name, *args, **kwargs)`
 - `plugin_errors(plugin_id=None) -> list[str]`
 - `plugin_load(descriptor, options=None) -> bool` loads a new plugin instance.
@@ -246,6 +248,19 @@ The thread-safe local environment implementation exposes:
 
 Use it directly for local application state; use `PluginManager` or `Plugin`
 for cross-process state.
+
+## Concurrency & CUDA IPC helpers
+
+- `KeyedCoalescingExecutor(handler, *, max_workers=4, thread_name_prefix="parallelazy-coalesce", on_error=None)`
+  runs `handler(key, payload)` in a thread pool with at most one active task per key
+  and latest-value-wins coalescing for superseded payloads. Supports `submit(key, payload) -> bool`,
+  `drain(timeout=None) -> bool`, `shutdown(wait=True, cancel_pending=False)`, context-manager
+  usage, and `active_count`, `pending_count`, `dropped_count` properties.
+- `KeyedIpcEventPool(size=8, stale_after_s=30.0)` manages per-key `IpcEventPoolManaged`
+  instances with in-flight tensor retention until consumer `event.clear()` (or slot reclamation).
+  Exposes `acquire(key)`, `record(key, *tensors, stream=None)`, `collect_cleared()`,
+  `has_busy()`, `drain(timeout=30.0, poll_s=0.005, *, synchronize=False)`, `inflight_count`,
+  and `keys`. `IpcEventCuda.record(stream=None)` also accepts an optional `torch.cuda.Stream`.
 
 ## Data types
 

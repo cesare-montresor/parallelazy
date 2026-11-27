@@ -93,9 +93,15 @@ if __name__ == "__main__":
 
 ### Shared Environment (Manager-Owned Key/Value Store)
 - Plugin: `self.env_set(name, value, wait=True) -> bool`, `self.env_get(name=None, default=None)`, `self.env_subscribe(name, callback) -> bool`, `self.env_unsubscribe(name) -> bool`
+- Stop-aware barriers on `Plugin`:
+  - `self.wait_for_env(name, predicate=None, *, timeout=None, poll_interval=0.05, default=None)` waits until `name` is set and satisfies `predicate` (default: `bool`), waking immediately on `stop()` without disturbing any `env_subscribe()` on the same key.
+  - `self.wait_for_env_all(names, predicate=None, *, timeout=None, poll_interval=0.05) -> dict | None` waits until every key in `names` matches (one `env_get()` snapshot RPC per poll).
 - Manager: `manager.env_set(name, value)`, `manager.env_get(name=None, default=None)`
 - `env_get()` with no key returns the full dict; with a key it distinguishes a stored `None` from an unset key (returns `default` only when unset).
 - `env_subscribe()` delivers updates in FIFO order and delivers the current value first before subsequent updates. Exceptions in callbacks are logged and reported to `on_error(..., source="env:<key>")` while keeping the subscription active.
+
+### Concurrency Helpers
+- `KeyedCoalescingExecutor(handler, *, max_workers=4, on_error=None)` runs `handler(key, payload)` in a thread pool with **at most one active task per key**, **latest-value-wins coalescing** (new payloads arriving while a key is busy overwrite the pending slot instead of queuing unboundedly), and fair round-robin re-queuing across keys. Call `drain(timeout=...)` on stream completion and `shutdown(wait=True, cancel_pending=False)` in `on_stop()`.
 
 ### Plugin RPC & Dynamic Orchestration
 - Call any public method on another plugin:
@@ -115,6 +121,7 @@ if __name__ == "__main__":
 - Plain Python values, nested containers, NumPy arrays, and PyTorch CPU/CUDA tensors can be sent over topics, env, and RPC.
 - `parallelazy` automatically sanitizes payloads via `sanitize_for_ipc()`, which clones tensors received over IPC or backed by CUDA graph pools before re-sharing.
 - If a plugin produces tensors from a CUDA graph or `torch.compile` graph pool and publishes/returns them, mark them with `mark_graph_output(tensor)` so IPC sanitization clones them safely before cross-process transfer.
+- For GPU producers publishing tensors on a dedicated `torch.cuda.Stream` across multiple keys (e.g., layers), use `KeyedIpcEventPool(size=8, stale_after_s=30.0)`: call `event = pools.record(key, tensor, stream=...)` (retaining tensor references per slot until consumer `event.clear()` or slot reclamation), attach `event` to the topic payload, and call `pools.drain(timeout=30.0, synchronize=True)` before shutting down.
 
 ## Logging, Directories, and Monitoring
 

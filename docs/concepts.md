@@ -128,6 +128,12 @@ From the manager, use `env_set`, `env_get`, `env_subscribe`, and
 `env_unsubscribe`. `EnvironmentManager` itself is the thread-safe local
 key/value implementation.
 
+For multi-stage readiness or shutdown barriers inside a plugin, use
+`self.wait_for_env(name, predicate=None, *, timeout=None, poll_interval=0.05, default=None)`
+or `self.wait_for_env_all(names, predicate=None, *, timeout=None, poll_interval=0.05)`.
+Both wake immediately on `stop()` and do not disturb any `env_subscribe()`
+callback registered on the same key.
+
 ## Topics
 
 Topics are fan-out channels. A publisher sends one payload and every current
@@ -150,6 +156,13 @@ Topic payloads must be suitable for multiprocessing IPC. Plain Python values,
 containers, and PyTorch tensors are supported by the transport sanitization
 logic. Topic delivery is not a durable queue; messages published before a
 subscriber is registered are not replayed.
+
+For slow consumers receiving high-frequency per-key topic updates, wrap
+processing in `KeyedCoalescingExecutor` for bounded-memory, latest-value-wins
+backpressure with at most one active task per key. For GPU producers publishing
+CUDA tensors across multiple logical keys, use `KeyedIpcEventPool` to manage
+per-key CUDA IPC event pools, retain in-flight tensor references until consumer
+acknowledgement (or slot reclamation), and drain all keys under a shared timeout.
 
 ## RPC
 

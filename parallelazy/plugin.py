@@ -7,7 +7,8 @@ plugins must implement or can override.
 
 import json
 import logging
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -17,6 +18,8 @@ from parallelazy.utils import camel_to_kebab
 if TYPE_CHECKING:
     from parallelazy.plugin_data import PendingRequest
     from parallelazy.plugin_worker import PluginWorker
+
+_ENV_UNSET = object()
 
 
 class PluginState(Enum):
@@ -282,6 +285,111 @@ class Plugin:
     def env_unsubscribe(self, name: str) -> bool:
         """Unsubscribe from changes in an environment variable."""
         return self._worker.env_unsubscribe(name)
+
+    def wait_for_env(
+        self,
+        name: str,
+        predicate: Callable[[Any], bool] | None = None,
+        *,
+        timeout: float | None = None,
+        poll_interval: float = 0.05,
+        default: Any = None,
+    ) -> Any:
+        """Block cooperatively until env key ``name`` satisfies ``predicate``.
+
+        Checks the current value via ``env_get()`` and sleeps with
+        ``wait_for_stop(poll_interval)`` so shutdown requests wake the caller
+        immediately without interfering with any ``env_subscribe()`` callback
+        registered on the same key.
+
+        Args:
+            name: Environment variable key to watch.
+            predicate: Optional callable ``(value) -> bool``. Defaults to truthiness
+                (``bool(value)``) once the key is present.
+            timeout: Optional maximum seconds to wait. ``None`` waits until matched
+                or stop is requested.
+            poll_interval: Seconds between checks while waiting.
+            default: Value returned if stop is requested or ``timeout`` expires.
+
+        Returns:
+            The matching environment value, or ``default`` on stop/timeout.
+        """
+        if poll_interval <= 0:
+            raise ValueError(f"poll_interval must be > 0, got {poll_interval}")
+        check = bool if predicate is None else predicate
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        while True:
+            value = self.env_get(name, default=_ENV_UNSET)
+            if value is not _ENV_UNSET and check(value):
+                return value
+
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return default
+                wait_s = min(poll_interval, remaining)
+            else:
+                wait_s = poll_interval
+
+            if self.wait_for_stop(wait_s):
+                return default
+
+    def wait_for_env_all(
+        self,
+        names: Sequence[str],
+        predicate: Callable[[Any], bool] | None = None,
+        *,
+        timeout: float | None = None,
+        poll_interval: float = 0.05,
+    ) -> dict[str, Any] | None:
+        """Block cooperatively until every env key in ``names`` satisfies ``predicate``.
+
+        Useful as a multi-stage readiness or shutdown barrier (for example,
+        waiting for multiple producer plugins to set their completion flags).
+
+        Args:
+            names: Environment variable keys that must all match.
+            predicate: Optional callable ``(value) -> bool`` applied to each key.
+                Defaults to truthiness (``bool(value)``).
+            timeout: Optional maximum seconds to wait.
+            poll_interval: Seconds between checks while waiting.
+
+        Returns:
+            A ``dict`` mapping each key in ``names`` to its matched value, or
+            ``None`` if stop is requested or ``timeout`` expires.
+        """
+        if poll_interval <= 0:
+            raise ValueError(f"poll_interval must be > 0, got {poll_interval}")
+        key_list = list(names)
+        if not key_list:
+            return {}
+        check = bool if predicate is None else predicate
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        while True:
+            env = self.env_get()
+            if isinstance(env, dict):
+                matched: dict[str, Any] = {}
+                all_ready = True
+                for key in key_list:
+                    if key not in env or not check(env[key]):
+                        all_ready = False
+                        break
+                    matched[key] = env[key]
+                if all_ready:
+                    return matched
+
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return None
+                wait_s = min(poll_interval, remaining)
+            else:
+                wait_s = poll_interval
+
+            if self.wait_for_stop(wait_s):
+                return None
     
     def plugin_call(self, plugin_id: str, method_name: str, *args, **kwargs) -> Any:
         """Call a method provided by the manager or another plugin."""
