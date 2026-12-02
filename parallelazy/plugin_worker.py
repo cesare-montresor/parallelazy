@@ -1295,19 +1295,26 @@ class PluginWorker:
                 get_device_ipc_backend(dev_type).synchronize()
         return all_drained
 
-    def _drop_auto_gpu_subscriber(self, plugin_id: str) -> None:
+    def _drop_auto_gpu_subscriber(
+        self, plugin_id: str, *, topic: str | None = None
+    ) -> None:
         pools = getattr(self, "_auto_gpu_event_pools", None)
         if not pools:
             return
-        suffix = f"\0{plugin_id}"
         pool_lock = getattr(self, "_auto_gpu_event_lock", None)
+
+        def _drop() -> None:
+            for pool in pools.values():
+                if topic is not None:
+                    pool.drop_key(f"{topic}\0{plugin_id}")
+                else:
+                    pool.drop_keys_with_suffix(f"\0{plugin_id}")
+
         if pool_lock is not None:
             with pool_lock:
-                for pool in pools.values():
-                    pool.drop_keys_with_suffix(suffix)
+                _drop()
         else:
-            for pool in pools.values():
-                pool.drop_keys_with_suffix(suffix)
+            _drop()
 
     def _drain_auto_gpu_event_pools(self) -> None:
         pools = getattr(self, "_auto_gpu_event_pools", None)
@@ -1622,13 +1629,18 @@ class PluginWorker:
             snapshots = getattr(self, "_topic_subscriber_snapshots", None)
             if snapshots is not None:
                 snapshots[topic] = tuple(self.topic_subscribers[topic].items())
+            still_subscribed = any(
+                plugin_id in subs for subs in self.topic_subscribers.values()
+            )
         
         try:
             sub.close()
         except Exception as e:
             logger.info(f"Error closing queue for topic '{topic}': {e}", exc_info=True)
 
-        self._drop_auto_gpu_subscriber(plugin_id)
+        self._drop_auto_gpu_subscriber(
+            plugin_id, topic=topic if still_subscribed else None
+        )
 
         return True
     

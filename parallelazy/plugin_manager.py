@@ -1205,13 +1205,17 @@ class PluginManager:
                 get_device_ipc_backend(dev_type).synchronize()
         return all_drained
 
-    def _drop_auto_gpu_subscriber(self, plugin_id: str) -> None:
+    def _drop_auto_gpu_subscriber(
+        self, plugin_id: str, *, topic: str | None = None
+    ) -> None:
         if not self._auto_gpu_event_pools:
             return
-        suffix = f"\0{plugin_id}"
         with self._auto_gpu_event_lock:
             for pool in self._auto_gpu_event_pools.values():
-                pool.drop_keys_with_suffix(suffix)
+                if topic is not None:
+                    pool.drop_key(f"{topic}\0{plugin_id}")
+                else:
+                    pool.drop_keys_with_suffix(f"\0{plugin_id}")
 
     def _drain_auto_gpu_event_pools(self) -> None:
         pools = getattr(self, "_auto_gpu_event_pools", None)
@@ -1547,11 +1551,16 @@ class PluginManager:
                 if not subscribers:
                     del self._topic_subscribers[topic]
 
+            still_subscribed = any(
+                src_id in topic_subs for topic_subs in self._topic_subscribers.values()
+            )
             dst_id = self._topic_publishers.get(topic)
             if dst_id is not None and dst_id in self._plugins:
                 forward_rpc = self._plugins[dst_id].rpc
 
-        self._drop_auto_gpu_subscriber(src_id)
+        self._drop_auto_gpu_subscriber(
+            src_id, topic=topic if still_subscribed else None
+        )
 
         if forward_rpc is not None:
             try:
