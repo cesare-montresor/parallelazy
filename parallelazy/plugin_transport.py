@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import atexit
 import copy
 import dataclasses
@@ -93,7 +95,7 @@ class CudaIpcBackend:
 
     def create_event_pool(
         self, size: int = 8, stale_after_s: float = 30.0, *, device: Any = None
-    ) -> "IpcEventPoolManaged":
+    ) -> IpcEventPoolManaged:
         return IpcEventPoolManaged(size=size, stale_after_s=stale_after_s, device=device)
 
 
@@ -575,7 +577,7 @@ class _GpuSyncWrapper:
 
     def __init__(
         self,
-        pool: "KeyedIpcEventPool",
+        pool: KeyedIpcEventPool,
         base_key: str,
         retained: tuple[torch.Tensor, ...],
         stream: Any,
@@ -641,7 +643,7 @@ def _prepare_gpu_sync_wrapper(
     has_tensor: bool,
     stream: Any,
     sync_key: str | None,
-    get_event_pool: Callable[[str, Any], "KeyedIpcEventPool"],
+    get_event_pool: Callable[[str, Any], KeyedIpcEventPool],
     pool_lock: threading.Lock | None = None,
 ) -> _GpuSyncWrapper | None:
     """Prepare a per-subscriber GPU sync envelope wrapper when ``data`` has GPU tensors."""
@@ -691,7 +693,7 @@ def _prepare_gpu_sync_wrapper(
 _SLOT_ID_COUNTER = itertools.count(1)
 _CONSUMER_CACHE_LOCK = threading.Lock()
 _CONSUMER_EVENT_CACHE: OrderedDict[tuple[int, int], tuple[cuda.Event, cuda.Event]] = OrderedDict()
-_CONSUMER_SHM_CACHE: OrderedDict[str, tuple["SharedMemory | _UntrackedPosixSharedMemory", memoryview]] = OrderedDict()
+_CONSUMER_SHM_CACHE: OrderedDict[str, tuple[SharedMemory | _UntrackedPosixSharedMemory, memoryview]] = OrderedDict()
 _MAX_CONSUMER_EVENT_CACHE = 4096
 _MAX_CONSUMER_SHM_CACHE = 512
 
@@ -788,7 +790,7 @@ def _reconstruct_cached_ipc_event(
     shm_name: str,
     slot_idx: int,
     seq: int,
-) -> "IpcEventCuda":
+) -> IpcEventCuda:
     with _CONSUMER_CACHE_LOCK:
         events = _CONSUMER_EVENT_CACHE.get(slot_uid)
         if events is None:
@@ -896,7 +898,7 @@ class IpcEventCuda:
         elif self._ack_seq is not None:
             self._ack_seq[0] = self._seq
 
-    def __enter__(self) -> "IpcEventCuda":
+    def __enter__(self) -> IpcEventCuda:
         self.wait()
         return self
 
@@ -904,7 +906,7 @@ class IpcEventCuda:
         self.clear()
 
     @contextmanager
-    def consume(self, stream: cuda.Stream | None = None) -> Iterator["IpcEventCuda"]:
+    def consume(self, stream: cuda.Stream | None = None) -> Iterator[IpcEventCuda]:
         """Context manager for non-blocking GPU stream consumption.
 
         Enqueues ``wait_stream(stream)`` on entry and ``clear(stream)`` on exit,
