@@ -167,16 +167,8 @@ class ApiLifecycleTests(unittest.TestCase):
                 self.assertEqual(results, {"ok-1": True, "bad": False, "ok-2": True})
                 self.assertEqual(sorted(manager.plugin_list()), ["ok-1", "ok-2"])
 
-    def test_descriptor_empty_docstring_redefinition_and_unknown_ids(self):
+    def test_descriptor_empty_docstring_and_unknown_ids(self):
         self.assertEqual(_NoDocstringProbe.Descriptor("1.0.0", "tests").description, "")
-
-        class _RedefProbe(Plugin):
-            pass
-
-        class _RedefProbe(Plugin):
-            pass
-
-        self.assertIs(Plugin._registry["_RedefProbe"], _RedefProbe)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             with make_manager(tmpdir) as manager:

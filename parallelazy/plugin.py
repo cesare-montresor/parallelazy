@@ -111,22 +111,6 @@ class Plugin:
         self.topic_publish("topic", data)
     """
 
-    _registry: dict[str, type["Plugin"]] = {}
-        
-    def __init_subclass__(cls, plugin_name: str | None = None, **kwargs):
-        super().__init_subclass__(**kwargs)
-        
-        # Determine registry key: custom plugin_name or default class name
-        key = plugin_name or cls.__name__
-        
-        if key in cls._registry:
-            logging.getLogger(__name__).debug(
-                "Overwriting existing plugin registration for '%s'", key
-            )
-            
-        cls._registry[key] = cls
-
-
     @classmethod
     def default_options(cls) -> dict[str, Any]:
         return {}
