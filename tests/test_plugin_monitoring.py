@@ -221,7 +221,7 @@ class PluginMonitoringTests(unittest.TestCase):
     def test_pipe_probe_reports_bytes_without_consuming_payload(self):
         receive, send = __import__("torch").multiprocessing.Pipe(duplex=False)
         subscriber = SimpleNamespace(
-            queue_descriptor=QueueDescriptor(send=send, recieve=receive)
+            queue_descriptor=QueueDescriptor(send=send, receive=receive)
         )
         monitor = PipelineMonitor(MonitoringAdapter(_FakeManager()))
 

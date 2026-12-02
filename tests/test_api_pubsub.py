@@ -5,7 +5,8 @@ from typing import Any
 
 import torch
 
-from parallelazy import Plugin, PluginRPC
+from parallelazy import Plugin
+from parallelazy.plugin_rpc import PluginRPC
 from tests.helpers import make_manager, wait_until
 
 

@@ -92,15 +92,14 @@ class ManagerOptions:
 
 class QueueDescriptor:
     """Descriptor for holding read/write connections representing a pipe-backed queue."""
+
     def __init__(
         self,
         send: Connection | None = None,
         receive: Connection | None = None,
-        *,
-        recieve: Connection | None = None,
     ):
         self.send = send
-        self.receive = receive if receive is not None else recieve
+        self.receive = receive
     
     def __str__(self):
         send_closed = self.send.closed if self.send is not None else None
@@ -143,21 +142,15 @@ class Queue:
             raise ValueError("Queue has no send end")
         self._send.put(item)
 
-    def put_nowait(self, item: Any) -> None:
-        self.put(item)
-
     def send_bytes(self, data: bytes) -> None:
         if self._send is None:
             raise ValueError("Queue has no send end")
         self._send.send_bytes(data)
-    
+
     def get(self) -> Any:
         if self._receive is None:
             raise ValueError("Queue has no receive end")
         return self._receive.get()
-    
-    def get_nowait(self) -> Any:
-        return self.get()
 
     def close_sender(self) -> None:
         if self._send is not None:
@@ -217,9 +210,6 @@ class QueueReceive:
     def close(self) -> None:
         self._conn.close()
 
-
-# Backwards-compatible alias for the legacy misspelled name.
-QueueRecive = QueueReceive
 
 class Channel:
     """

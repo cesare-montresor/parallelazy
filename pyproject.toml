@@ -27,10 +27,12 @@ classifiers = [
 
 dependencies = [
     "torch",
-    "numpy"
 ]
 
 [project.optional-dependencies]
+dev = [
+    "numpy",
+]
 monitoring = [
     "psutil",
     "nvidia-ml-py",

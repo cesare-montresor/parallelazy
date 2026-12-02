@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from parallelazy import Plugin
-from parallelazy.plugin_data import Queue, QueueReceive, QueueRecive
+from parallelazy.plugin_data import Queue, QueueReceive
 from parallelazy.plugin_logging import _RecoveringFileHandler, plugin_log_filename
 from parallelazy.utils import process_start_spawn
 from tests.helpers import make_manager, wait_until
@@ -153,9 +153,9 @@ class ApiLoggingAndMonitoringTests(unittest.TestCase):
 
     def test_core_logging_descriptor_and_spawn_invariants(self):
         self.assertEqual(_RecoveringFileHandler.terminator, "\n")
-        self.assertIs(QueueRecive, QueueReceive)
         q = Queue()
         try:
+            self.assertIsInstance(q.receiver, QueueReceive)
             text = str(q.descriptor())
             self.assertIn("send_closed=False", text)
             self.assertIn("receive_closed=False", text)
