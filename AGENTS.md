@@ -1,5 +1,5 @@
 ## Keeping this file current
-Last synced: 662dd0b2147f1908e6b2a65359a2aeea6bcff3bb
+Last synced: a9b40180f1e2e515e62673fc7121624255160b85
 
 At the start of every session:
 1. Find commits since the last sync: `git log --oneline <Last synced hash>..HEAD`
@@ -44,6 +44,7 @@ At the end of every session:
 - `parallelazy/`: public API plus manager, worker, protocol, transport, concurrency, logging, and monitor.
 - `tests/`: `unittest` coverage for lifecycle, logging, monitoring, and CUDA IPC.
 - `examples/`: runnable end-to-end plugin examples; invoke as modules from repo root.
+- `benchmarks/`: profiling scripts (`profile_suite.py`, `profile_bottlenecks.py`) and profiling notes.
 - `docs/`: user-facing setup, concepts, API, examples, monitoring, and troubleshooting.
 - `changelogs/`: per-release notes (`vX.Y.Z.md`) and `changelog.sh` generator for root `CHANGELOG.md`.
 - `.github/workflows/publish.yml`: release-branch build, changelog check, and PyPI publishing workflow.
