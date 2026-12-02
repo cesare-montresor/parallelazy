@@ -68,14 +68,7 @@ from parallelazy.plugin_monitor import (
     ProcessMetric,
     TopicMetric,
 )
-from parallelazy.plugin_rpc import (
-    MessageUID,
-    PluginCoreRPC,
-    PluginEnvRPC,
-    PluginLifeCycleRPC,
-    PluginRPC,
-    PluginTopicRPC,
-)
+from parallelazy.plugin_rpc import MessageUID, PluginRPC
 from parallelazy.plugin_transport import (
     CudaIpcBackend,
     DeviceIpcBackend,
@@ -136,11 +129,7 @@ __all__ = [
     "PluginInfo",
     "PluginManager",
     "MessageUID",
-    "PluginCoreRPC",
-    "PluginEnvRPC",
-    "PluginLifeCycleRPC",
     "PluginRPC",
-    "PluginTopicRPC",
     "PluginWorker",
     "CudaIpcBackend",
     "DeviceIpcBackend",

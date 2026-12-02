@@ -68,19 +68,11 @@ class MessageUID:
     def current(self) -> int: return self._last
 
 
-class PluginCoreRPC:
+class PluginRPC:
     """
-    Wraps bidirectional channel for communication between manager and plugin for a clean API interface:
-    - Environment variable access
-    - Pub/sub publishing
-    - Service invocation
-    - Manager state queries
-    
-    Usage in plugin:
-        def on_start(self):
-            model = self.manager.get_env("model")
-            self.manager.set_env("training_status", "started")
-            self.manager.publish("training_topic", {"epoch": 1})
+    Bidirectional RPC endpoint over a ``Channel`` between manager and plugin worker.
+    Handles request/response correlation, one-way notifications, incoming command
+    dispatch, and typed convenience methods for lifecycle, environment, and topics.
     """
 
     
@@ -250,10 +242,16 @@ class PluginCoreRPC:
             raise Exception(f"Error on forwarding {req}: {remote_result.error}")
         return remote_result.result 
 
+    def _send_with_ipc_retry(self, payload: Any, sanitize_fn: Callable[[Any], Any]) -> None:
+        try:
+            self.channel.send(payload)
+        except RuntimeError as e:
+            if not _is_ipc_republish_error(e):
+                raise
+            self.channel.send(sanitize_fn(payload))
+
     def request(self, req: Request) -> PendingRequest:
-        """
-        send a request
-        """
+        """Send a request and return a PendingRequest that resolves to its Response."""
         if req.message_id is None:
             req.message_id = self.uid.next()
         if req.sender is None:
@@ -276,28 +274,12 @@ class PluginCoreRPC:
             self._pending[message_id] = pending_request
 
         try:
-            self.channel.send(req)
-        except RuntimeError as e:
-            if _is_ipc_republish_error(e):
-                req = sanitize_for_ipc(req)
-                try:
-                    self.channel.send(req)
-                except Exception as retry_err:
-                    self._evict_pending(message_id)
-                    if isinstance(retry_err, (EOFError, OSError, BrokenPipeError, ValueError)):
-                        self._disconnected = True
-                    pending_request.set_error(retry_err)
-                    return pending_request
-                return pending_request
-            self._evict_pending(message_id)
-            pending_request.set_error(e)
-            return pending_request
+            self._send_with_ipc_retry(req, sanitize_for_ipc)
         except Exception as e:
             self._evict_pending(message_id)
             if isinstance(e, (EOFError, OSError, BrokenPipeError, ValueError)):
                 self._disconnected = True
             pending_request.set_error(e)
-            return pending_request
         return pending_request
 
     def notify(self, req: Request) -> bool:
@@ -308,28 +290,15 @@ class PluginCoreRPC:
         if not self._running or self._disconnected:
             return False
         try:
-            self.channel.send(req)
+            self._send_with_ipc_retry(req, sanitize_for_ipc)
             return True
-        except RuntimeError as e:
-            if _is_ipc_republish_error(e):
-                req = sanitize_for_ipc(req)
-                try:
-                    self.channel.send(req)
-                    return True
-                except Exception as retry_err:
-                    if isinstance(retry_err, (EOFError, OSError, BrokenPipeError, ValueError)):
-                        self._disconnected = True
-                    return False
-            return False
         except Exception as e:
             if isinstance(e, (EOFError, OSError, BrokenPipeError, ValueError)):
                 self._disconnected = True
             return False
-    
+
     def respond(self, req: Request, result: Any = None, error: Any = None) -> None:
-        """
-        send a response
-        """
+        """Send a response to an incoming request."""
         if not self._running:
             logger.debug(f"Plugin {self.plugin_id} RPC is shutting down, response discarded")
             return None
@@ -341,18 +310,13 @@ class PluginCoreRPC:
         resp = Response(result=result, error=error)
         resp.message_id = req.message_id
         resp.sender = self.plugin_id
-        
+
+        def _sanitize_response(r: Response) -> Response:
+            r.result = sanitize_for_ipc(r.result)
+            return r
+
         try:
-            self.channel.send(resp)
-        except RuntimeError as e:
-            if _is_ipc_republish_error(e):
-                resp.result = sanitize_for_ipc(resp.result)
-                try:
-                    self.channel.send(resp)
-                except OSError:
-                    logger.debug(f"Plugin {self.plugin_id} could not send response (channel closed)")
-            else:
-                raise
+            self._send_with_ipc_retry(resp, _sanitize_response)
         except OSError:
             # Channel is closed, likely during shutdown
             logger.debug(f"Plugin {self.plugin_id} could not send response (channel closed)")
@@ -548,273 +512,103 @@ class PluginCoreRPC:
             self._inline_commands.discard(cmd)
 
 
-class PluginLifeCycleRPC(PluginCoreRPC):
-    """Convience class with manager-specific commands pre-registered.
-    PLUGIN_LOAD = "plugin_load"
-    PLUGIN_START = "plugin_start"
-    PLUGIN_STOP = "plugin_stop"
-    PLUGIN_UNLOAD = "plugin_unload"
-    PLUGIN_STATUS = "plugin_status"
-    PLUGIN_STATUS_ALL = "plugin_status_all"
-    PLUGIN_ERRORS = "plugin_errors"
-    PLUGIN_CALL = "plugin_call"
-    """
+    # ========================================================================
+    # LIFECYCLE & STATUS COMMANDS
+    # ========================================================================
+
     def plugin_load(self, descriptor: Any, options: dict[str, Any] | None = None) -> PendingRequest:
         """Ask the manager to load an instance described by descriptor."""
-        try:
-            return self.request(RequestPluginLoad(descriptor=descriptor, options=options))
-        except Exception as e:
-            logger.error(f"Failed to load plugin '{descriptor}': {e}")
-            return self._failed_request(e)
+        return self.request(RequestPluginLoad(descriptor=descriptor, options=options))
 
     def plugin_start(self, plugin_id: str | None = None) -> PendingRequest:
-        """
-        Start a plugin. A manager omits plugin_id when starting its worker.
-        """
-        try:
-            return self.request(RequestPluginStart(plugin_id=plugin_id))
-        except Exception as e:
-            logger.error(f"Failed to start plugin: {e}")
-            return self._failed_request(e)
-    
+        """Start a plugin. A manager omits plugin_id when starting its worker."""
+        return self.request(RequestPluginStart(plugin_id=plugin_id))
 
     def plugin_stop(self, plugin_id: str | None = None) -> PendingRequest:
-        """
-        Stop a plugin. A manager omits plugin_id when stopping its worker.
-        """
-        try:
-            return self.request(RequestPluginStop(plugin_id=plugin_id))
-        except Exception as e:
-            logger.error(f"Failed to stop plugin: {e}")
-            return self._failed_request(e)
+        """Stop a plugin. A manager omits plugin_id when stopping its worker."""
+        return self.request(RequestPluginStop(plugin_id=plugin_id))
 
     def plugin_unload(self, plugin_id: str) -> PendingRequest:
         """Ask the manager to unload a plugin."""
-        try:
-            return self.request(RequestPluginUnload(plugin_id=plugin_id))
-        except Exception as e:
-            logger.error(f"Failed to unload plugin '{plugin_id}': {e}")
-            return self._failed_request(e)
-        
+        return self.request(RequestPluginUnload(plugin_id=plugin_id))
+
     def plugin_call(self, plugin_id: str, method_name: str, *args, **kwargs) -> PendingRequest:
-        """
-        Call a method on the plugin.
-        
-        Args:
-            plugin_id: ID of the plugin to call
-            method_name: Name of the method to call
-            *args: Positional arguments
-            **kwargs: Keyword arguments
-        
-        Returns:
-            PendingRequest resolving to the method return value
-        """
-        try:
-            return self.request(RequestPluginCall(plugin_id=plugin_id, method_name=method_name, args=args, kwargs=kwargs))
-        except Exception as e:
-            logger.error(f"Failed to call plugin method '{method_name}': {e}")
-            return self._failed_request(e)
-        
-    
-    # ========================================================================
-    # STATUS: Query manager state
-    # ========================================================================
-    
+        """Call a method on a plugin."""
+        return self.request(
+            RequestPluginCall(
+                plugin_id=plugin_id,
+                method_name=method_name,
+                args=args,
+                kwargs=kwargs,
+            )
+        )
+
     def plugin_status(self, plugin_id: str | None = None) -> PendingRequest:
-        """
-        Get status of another plugin.
-        
-        Args:
-            plugin_id: Plugin identifier
-        
-        Returns:
-            PendingRequest resolving to status info
-        """
-        try:
-            return self.request(RequestPluginStatus(plugin_id=plugin_id))
-        except Exception as e:
-            logger.debug(f"Failed to get status for {plugin_id}: {e}")
-            import traceback
-            logger.debug(traceback.format_exc())
-            return self._failed_request(e)
-    
+        """Get status of a plugin."""
+        return self.request(RequestPluginStatus(plugin_id=plugin_id))
+
     def plugin_status_all(self) -> PendingRequest:
-        """
-        List all loaded plugins and their status.
-        
-        Returns:
-            PendingRequest resolving to dictionary of plugin_id -> status info
-        """
-        try:
-            return self.request(RequestPluginStatusAll())
-        except Exception as e:
-            logger.error(f"Failed to list plugins: {e}")
-            return self._failed_request(e)
+        """List all loaded plugins and their status."""
+        return self.request(RequestPluginStatusAll())
 
-    
     def plugin_errors(self, plugin_id: str | None = None) -> PendingRequest:
-        """
-        Get any errors from the manager or other plugins.
-        
-        Returns:
-            PendingRequest resolving to error list
-        """
-        try:
-            return self.request(RequestPluginErrors(plugin_id=plugin_id))
-        except Exception as e:
-            logger.error(f"Failed to get plugin errors: {e}")
-            return self._failed_request(e)
-
-class PluginEnvRPC(PluginCoreRPC):
-    """Convience class with plugin-specific commands pre-registered."""
+        """Get recorded error messages from a plugin."""
+        return self.request(RequestPluginErrors(plugin_id=plugin_id))
 
     # ========================================================================
     # ENVIRONMENT VARIABLES
     # ========================================================================
-    
-    def env_get(self, var_name: str) -> PendingRequest:
-        """
-        Get environment variable from manager.
-        
-        Args:
-            var_name: Variable key
-        
-        Returns:
-            PendingRequest resolving to variable value
-        """
-        try:
-            return self.request(RequestEnvGet(name=var_name))
-        except Exception as e:
-            logger.error(f"Failed to get env variable '{var_name}': {e}")
-            return self._failed_request(e)
 
-    
+    def env_get(self, var_name: str) -> PendingRequest:
+        """Get an environment variable from the manager."""
+        return self.request(RequestEnvGet(name=var_name))
+
     def env_set(self, var_name: str, value: Any) -> PendingRequest:
-        """
-        Set environment variable in manager (notifies subscribed plugins).
-        
-        Args:
-            var_name: Variable key
-            value: Variable value
-        """
+        """Set an environment variable in the manager (notifies subscribed plugins)."""
         try:
             value, _ = sanitize_for_ipc_with_info(value, probe_cuda_ipc=False)
-            return self.request(RequestEnvSet(name=var_name, value=value))
         except Exception as e:
             logger.error(f"Failed to set env variable '{var_name}': {e}")
             return self._failed_request(e)
-    
+        return self.request(RequestEnvSet(name=var_name, value=value))
+
     def env_get_all(self) -> PendingRequest:
-        """
-        Get all environment variables.
-        
-        Returns:
-            PendingRequest resolving to dictionary of all env variables
-        """
-        try:
-            return self.request(RequestEnvGetAll())
-        except Exception as e:
-            logger.error(f"Failed to get all env variables: {e}")
-            return self._failed_request(e)
-        
+        """Get all environment variables."""
+        return self.request(RequestEnvGetAll())
+
     def env_subscribe(self, var_name: str) -> PendingRequest:
-        """
-            Subscribe to an environment variable.
+        """Subscribe to an environment variable."""
+        return self.request(RequestEnvSubscribe(name=var_name))
 
-        """
-        try:
-            return self.request(RequestEnvSubscribe(name=var_name))
-        except Exception as e:
-            logger.error(f"Failed to subscribe to env variable '{var_name}': {e}")
-            return self._failed_request(e)
-        
     def env_unsubscribe(self, var_name: str) -> PendingRequest:
-        """
-            Unsubscribe from an environment variable.
-
-        """
-        try:
-            return self.request(RequestEnvUnsubscribe(name=var_name))
-        except Exception as e:
-            logger.error(f"Failed to unsubscribe from env variable '{var_name}': {e}")
-            return self._failed_request(e)
+        """Unsubscribe from an environment variable."""
+        return self.request(RequestEnvUnsubscribe(name=var_name))
 
     def env_update(self, var_name: str, value: Any = None) -> PendingRequest:
-        """
-            Update an environment variable.
-
-        """
-        try:
-            return self.request(RequestEnvUpdate(name=var_name, value=value))
-        except Exception as e:
-            logger.error(f"Failed to notify update env variable '{var_name}': {e}")
-            return self._failed_request(e)
+        """Send a request-response environment variable update."""
+        return self.request(RequestEnvUpdate(name=var_name, value=value))
 
     def env_notify(self, var_name: str, value: Any = None) -> bool:
         """Send a one-way environment variable update notification (no Response round-trip)."""
-        try:
-            return self.notify(RequestEnvUpdate(name=var_name, value=value, one_way=True))
-        except Exception as e:
-            logger.error(f"Failed to notify update env variable '{var_name}': {e}")
-            return False
+        return self.notify(RequestEnvUpdate(name=var_name, value=value, one_way=True))
 
-class PluginTopicRPC(PluginCoreRPC):
     # ========================================================================
-    # PUB/SUB: Publishing
+    # TOPIC PUB/SUB
     # ========================================================================
-    
+
     def topic_announce(self, topic: str) -> PendingRequest:
-        """
-        Announce a topic.
-        
-        Args:
-            topic: Topic name
-        """
-        try:
-            return self.request(RequestTopicAnnounce(topic=topic))
-        except Exception as e:
-            logger.error(f"Failed to announce topic '{topic}': {e}")
-            return self._failed_request(e)
+        """Announce a topic."""
+        return self.request(RequestTopicAnnounce(topic=topic))
 
     def topic_subscribe(self, subscriber: Subscriber) -> PendingRequest:
-        """
-        Subscribe to a topic.
-        
-        Args:
-            subscriber: Subscriber descriptor
-        """
-        try:
-            return self.request(RequestTopicSubscribe(subscriber=subscriber))
-        except Exception as e:
-            logger.error(f"Failed to subscribe to '{subscriber}': {e}")
-            return self._failed_request(e)
+        """Subscribe to a topic."""
+        return self.request(RequestTopicSubscribe(subscriber=subscriber))
 
     def topic_unsubscribe(self, subscriber: Subscriber) -> PendingRequest:
-        """
-        Unsubscribe from a topic.
-        
-        Args:
-            subscriber: Subscriber descriptor
-        """
-        try:
-            return self.request(RequestTopicUnsubscribe(subscriber=subscriber))
-        except Exception as e:
-            logger.error(f"Failed to unsubscribe from '{subscriber}': {e}")
-            return self._failed_request(e)
+        """Unsubscribe from a topic."""
+        return self.request(RequestTopicUnsubscribe(subscriber=subscriber))
 
     def topic_list(self, plugin_id: str | None = None) -> PendingRequest:
-        """
-        List all published topics.
-        Returns:
-            PendingRequest resolving to list of topic names
-        """
-        try:
-            return self.request(RequestTopicList(plugin_id=plugin_id))
-        except Exception as e:
-            logger.error(f"Failed to list topics: {e}")
-            return self._failed_request(e)
-        
-class PluginRPC(PluginLifeCycleRPC, PluginEnvRPC, PluginTopicRPC):
-    """Convience class with all command categories pre-registered."""
-    pass
+        """List published topics."""
+        return self.request(RequestTopicList(plugin_id=plugin_id))
 
