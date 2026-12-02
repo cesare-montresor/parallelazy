@@ -266,13 +266,16 @@ for cross-process state.
   is given), `wait_stream(stream=None)`, `clear(stream=None)`, `is_cleared()`, blocking `with event:`,
   and non-blocking `with event.consume(stream=None):`.
 - Transparent topic GPU synchronization: pass `sync_gpu=True` to `topic_publish(topic, data, *, sync_gpu=None, stream=None, sync_key=None)`
-  (or enable globally via `PluginManager(..., auto_sync_gpu=True)`). Non-CPU tensors are
-  automatically synchronized across processes using per-subscriber cached GPU events with
+  (or enable globally via `PluginManager(..., auto_sync_gpu=True)` / `ManagerOptions(auto_sync_gpu=True)`).
+  Non-CPU tensors are automatically synchronized across processes using per-subscriber cached GPU events with
   non-blocking stream waits on the subscriber (and producer-side `synchronize()` fallback for
-  non-CUDA accelerators without interprocess GPU events). Payloads already carrying an explicit
-  `IpcEvent` are not double-wrapped. Call `drain_gpu_sync(timeout=30.0, *, synchronize=False) -> bool`
+  multi-device payloads or non-CUDA accelerators without interprocess GPU events). Payloads already carrying
+  an explicit `IpcEvent` are not double-wrapped. Call `drain_gpu_sync(timeout=30.0, *, synchronize=False) -> bool`
   on a `Plugin` or `PluginManager` to explicitly drain in-flight auto-sync events before
-  checkpointing or signaling completion.
+  checkpointing or signaling completion. **Lifetime caveat:** `_topic_listener` calls `clear()` in `finally:`
+  as soon as the topic callback returns — if a subscriber hands a received GPU tensor off to a background
+  thread or `KeyedCoalescingExecutor`, it must `.clone()` inside the callback or use an explicit
+  `KeyedIpcEventPool` + `with event.consume():` inside the worker handler.
 - Backend registry: `DeviceIpcBackend`, `CudaIpcBackend`, `register_device_ipc_backend(backend)`,
   `get_device_ipc_backend(device_type)`, and `release_device_ipc()` (`release_cuda_ipc()` remains
   as a backwards-compatible alias).

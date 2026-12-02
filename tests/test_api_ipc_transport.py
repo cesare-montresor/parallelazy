@@ -419,13 +419,13 @@ class DeviceBackendAndAutoSyncTests(unittest.TestCase):
             def release_ipc(self) -> None:
                 release_calls.append("released")
 
-            def synchronize(self, stream: Any = None) -> None:
-                sync_calls.append(stream)
+            def synchronize(self, stream: Any = None, *, device: Any = None) -> None:
+                sync_calls.append((stream, device))
 
             def supports_ipc_events(self) -> bool:
                 return False
 
-            def create_event_pool(self, size: int = 8, stale_after_s: float = 30.0) -> Any:
+            def create_event_pool(self, size: int = 8, stale_after_s: float = 30.0, *, device: Any = None) -> Any:
                 raise NotImplementedError
 
         register_device_ipc_backend(_FakeXpuBackend())
@@ -451,9 +451,187 @@ class DeviceBackendAndAutoSyncTests(unittest.TestCase):
                     get_event_pool=lambda _dt, _dev: None,  # type: ignore[return-value]
                 )
             self.assertIsNone(wrapper)
-            self.assertEqual(sync_calls, ["mock-stream"])
+            self.assertEqual(sync_calls, [("mock-stream", None)])
         finally:
             _DEVICE_IPC_BACKENDS.pop("fake_xpu", None)
+
+    def test_gpu_sync_republish_retry_reuses_slot_and_multi_device_fallback_and_manager_options(self):
+        import logging
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from parallelazy import KeyedIpcEventPool, ManagerOptions
+        from parallelazy.plugin_transport import (
+            _DEVICE_IPC_BACKENDS,
+            _deliver_to_subscribers,
+            _GpuSyncEnvelope,
+            _GpuSyncWrapper,
+            _prepare_gpu_sync_wrapper,
+        )
+
+        # 1. ManagerOptions includes auto_sync_gpu
+        opts = ManagerOptions(auto_sync_gpu=True)
+        self.assertTrue(opts.to_manager_kwargs()["auto_sync_gpu"])
+
+        # 2. IPC-republish retry reuses the same slot and updates _inflight retention to cloned tensor
+        acquired_count = 0
+
+        class _FakeEvent:
+            def __init__(self, idx: int) -> None:
+                self.ready = object()
+                self.idx = idx
+                self.record_streams: list[Any] = []
+
+            def record(self, stream: Any = None) -> None:
+                self.record_streams.append(stream)
+
+            def is_cleared(self) -> bool:
+                return False
+
+        class _FakePool:
+            def acquire(self, _key: str) -> _FakeEvent:
+                nonlocal acquired_count
+                acquired_count += 1
+                return _FakeEvent(acquired_count)
+
+            def wait_all_free(self, timeout: float = 30.0, poll_s: float = 0.005) -> bool:
+                return False
+
+        pool = KeyedIpcEventPool(size=4, pool_factory=_FakePool)
+        orig = torch.tensor([1.0, 2.0])
+        cloned = torch.tensor([1.0, 2.0])
+        waited_streams: list[Any] = []
+        fake_current_stream = object()
+
+        class _FakeStream:
+            device = torch.device("cuda", 0)
+
+            def wait_stream(self, other: Any) -> None:
+                waited_streams.append(other)
+
+        custom_stream = _FakeStream()
+        wrapper = _GpuSyncWrapper(pool, "scores", (orig,), custom_stream, None)
+
+        sent_sub1: list[Any] = []
+        sent_sub2: list[Any] = []
+        attempts = 0
+
+        class _FakeQueue1:
+            def put(self, item: Any) -> None:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError("CUDA tensor was received from another process")
+                sent_sub1.append(item)
+
+        class _FakeQueue2:
+            def put(self, item: Any) -> None:
+                sent_sub2.append(item)
+
+        sub1 = SimpleNamespace(queue=_FakeQueue1(), close=lambda: None)
+        sub2 = SimpleNamespace(queue=_FakeQueue2(), close=lambda: None)
+        with (
+            patch("parallelazy.plugin_transport.sanitize_for_ipc", return_value=cloned),
+            patch(
+                "parallelazy.plugin_transport._inspect_gpu_payload",
+                return_value=({"cuda"}, [cloned], False),
+            ),
+            patch("parallelazy.plugin_transport.cuda.is_initialized", return_value=True),
+            patch("parallelazy.plugin_transport.cuda.current_stream", return_value=fake_current_stream),
+        ):
+            delivered, dead = _deliver_to_subscribers(
+                "scores",
+                orig,
+                [("sub-1", sub1), ("sub-2", sub2)],
+                logging.getLogger(__name__),
+                has_tensor=True,
+                wrap_for_subscriber=wrapper,
+            )
+
+        self.assertEqual(delivered, 2)
+        self.assertEqual(dead, [])
+        self.assertEqual(acquired_count, 2, "Retry must reuse sub-1's slot; sub-2 gets 1 slot")
+        self.assertEqual(waited_streams, [fake_current_stream])
+        self.assertIsInstance(sent_sub1[0], _GpuSyncEnvelope)
+        self.assertIs(sent_sub1[0].payload, cloned)
+        self.assertEqual(sent_sub1[0].event.record_streams, [custom_stream, custom_stream])
+        self.assertIsInstance(sent_sub2[0], _GpuSyncEnvelope)
+        self.assertIs(sent_sub2[0].payload, cloned)
+        self.assertEqual(sent_sub2[0].event.record_streams, [custom_stream])
+        for retained_tensors, _ in pool._inflight.values():
+            self.assertIs(retained_tensors[0], cloned)
+
+        # 2b. Dead subscriber eviction drops ALL sync_keys for that subscriber;
+        #     generic put() error drops only the failed key so drain() never wedges
+        dead_pool = KeyedIpcEventPool(size=4, pool_factory=_FakePool)
+        dead_pool.record("layer0\0dead-sub", orig)
+        dead_wrapper = _GpuSyncWrapper(dead_pool, "layer1", (orig,), None, None)
+
+        class _BrokenQueue:
+            def put(self, _item: Any) -> None:
+                raise BrokenPipeError("dead subscriber")
+
+        class _PickleFailQueue:
+            def put(self, _item: Any) -> None:
+                raise TypeError("cannot pickle")
+
+        dead_sub = SimpleNamespace(queue=_BrokenQueue(), close=lambda: None)
+        bad_sub = SimpleNamespace(queue=_PickleFailQueue(), close=lambda: None)
+        delivered, dead = _deliver_to_subscribers(
+            "layer1",
+            orig,
+            [("dead-sub", dead_sub), ("bad-sub", bad_sub)],
+            logging.getLogger(__name__),
+            has_tensor=True,
+            wrap_for_subscriber=dead_wrapper,
+        )
+        self.assertEqual(delivered, 0)
+        self.assertEqual(dead, ["dead-sub"])
+        self.assertEqual(dead_pool.keys, ())
+        self.assertEqual(dead_pool.inflight_count, 0)
+        self.assertTrue(dead_pool.drain(timeout=0.05))
+
+        # 3. Multi-device payload on same event-capable backend syncs each device and returns None
+        synced_devices: list[Any] = []
+
+        class _MultiDevBackend:
+            device_type = "fake_gpu"
+
+            def is_initialized(self) -> bool:
+                return True
+
+            def release_ipc(self) -> None:
+                pass
+
+            def synchronize(self, stream: Any = None, *, device: Any = None) -> None:
+                synced_devices.append(device)
+
+            def supports_ipc_events(self) -> bool:
+                return True
+
+            def create_event_pool(self, size: int = 8, stale_after_s: float = 30.0, *, device: Any = None) -> Any:
+                raise AssertionError("Should not create event pool for multi-device payload")
+
+        _DEVICE_IPC_BACKENDS["fake_gpu"] = _MultiDevBackend()
+        try:
+            t0 = SimpleNamespace(device=torch.device("cuda", 0))
+            t1 = SimpleNamespace(device=torch.device("cuda", 1))
+            with patch(
+                "parallelazy.plugin_transport._inspect_gpu_payload",
+                return_value=({"fake_gpu"}, [t0, t1], False),
+            ):
+                res = _prepare_gpu_sync_wrapper(
+                    "multi",
+                    (t0, t1),
+                    has_tensor=True,
+                    stream=None,
+                    sync_key=None,
+                    get_event_pool=lambda _dt, _dev: pool,
+                )
+            self.assertIsNone(res)
+            self.assertEqual(set(synced_devices), {torch.device("cuda", 0), torch.device("cuda", 1)})
+        finally:
+            _DEVICE_IPC_BACKENDS.pop("fake_gpu", None)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_transparent_auto_sync_gpu_fanout_parallel_stream_and_explicit_consume(self):

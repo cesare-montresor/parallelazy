@@ -775,6 +775,8 @@ class PluginManager:
             for topic, publisher in list(self._topic_publishers.items()):
                 if publisher == plugin_id:
                     del self._topic_publishers[topic]
+
+        self._drop_auto_gpu_subscriber(plugin_id)
         
     def start_all_plugins(self, parallel: bool = True) -> dict[str, bool]:
         """Start all loaded plugins and return each plugin's result."""
@@ -1203,6 +1205,14 @@ class PluginManager:
                 get_device_ipc_backend(dev_type).synchronize()
         return all_drained
 
+    def _drop_auto_gpu_subscriber(self, plugin_id: str) -> None:
+        if not self._auto_gpu_event_pools:
+            return
+        suffix = f"\0{plugin_id}"
+        with self._auto_gpu_event_lock:
+            for pool in self._auto_gpu_event_pools.values():
+                pool.drop_keys_with_suffix(suffix)
+
     def _drain_auto_gpu_event_pools(self) -> None:
         pools = getattr(self, "_auto_gpu_event_pools", None)
         if not pools:
@@ -1278,6 +1288,8 @@ class PluginManager:
                             removed.close()
                     if not topic_subs:
                         del self._topic_subscribers[topic]
+            for sub_id in dead_ids:
+                self._drop_auto_gpu_subscriber(sub_id)
 
         return delivered
 
@@ -1538,6 +1550,8 @@ class PluginManager:
             dst_id = self._topic_publishers.get(topic)
             if dst_id is not None and dst_id in self._plugins:
                 forward_rpc = self._plugins[dst_id].rpc
+
+        self._drop_auto_gpu_subscriber(src_id)
 
         if forward_rpc is not None:
             try:

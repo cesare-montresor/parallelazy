@@ -12,7 +12,7 @@ import time
 import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
 from multiprocessing.shared_memory import SharedMemory
@@ -56,7 +56,7 @@ class DeviceIpcBackend(Protocol):
 
     def release_ipc(self) -> None: ...
 
-    def synchronize(self, stream: Any = None) -> None: ...
+    def synchronize(self, stream: Any = None, *, device: Any = None) -> None: ...
 
     def supports_ipc_events(self) -> bool: ...
 
@@ -78,13 +78,15 @@ class CudaIpcBackend:
             gc.collect()
             cuda.ipc_collect()
 
-    def synchronize(self, stream: Any = None) -> None:
+    def synchronize(self, stream: Any = None, *, device: Any = None) -> None:
         if not cuda.is_initialized():
             return
         if stream is not None:
             stream.synchronize()
+        elif device is not None:
+            cuda.synchronize(device)
         else:
-            cuda.current_stream().synchronize()
+            cuda.synchronize()
 
     def supports_ipc_events(self) -> bool:
         return True
@@ -122,13 +124,19 @@ class _GenericAcceleratorBackend:
             gc.collect()
             ipc_collect()
 
-    def synchronize(self, stream: Any = None) -> None:
+    def synchronize(self, stream: Any = None, *, device: Any = None) -> None:
         if stream is not None and hasattr(stream, "synchronize"):
             stream.synchronize()
             return
         mod = self._mod()
         sync = getattr(mod, "synchronize", None)
         if callable(sync):
+            if device is not None:
+                try:
+                    sync(device)
+                    return
+                except TypeError:
+                    pass
             sync()
             return
         accel = getattr(torch, "accelerator", None)
@@ -439,7 +447,7 @@ def _deliver_to_subscribers(
     subscribers: Any,
     log: logging.Logger,
     has_tensor: bool = False,
-    wrap_for_subscriber: Callable[[str, Any], Any] | None = None,
+    wrap_for_subscriber: Any = None,
 ) -> tuple[int, list[str]]:
     """Fan out a payload to subscribers, isolating failures and reporting dead IDs."""
     payload_bytes = None
@@ -464,11 +472,14 @@ def _deliver_to_subscribers(
                     if not sanitized_fallback and _is_ipc_republish_error(e):
                         data = sanitize_for_ipc(data)
                         sanitized_fallback = True
-                        item = (
-                            wrap_for_subscriber(sub_id, data)
-                            if wrap_for_subscriber is not None
-                            else data
-                        )
+                        if wrap_for_subscriber is not None and hasattr(
+                            wrap_for_subscriber, "rebind_after_sanitize"
+                        ):
+                            item = wrap_for_subscriber.rebind_after_sanitize(sub_id, item, data)
+                        elif wrap_for_subscriber is not None:
+                            item = wrap_for_subscriber(sub_id, data)
+                        else:
+                            item = data
                         subscriber.queue.put(item)
                     else:
                         raise
@@ -481,8 +492,16 @@ def _deliver_to_subscribers(
                 e,
             )
             dead_ids.append(sub_id)
+            if wrap_for_subscriber is not None and hasattr(
+                wrap_for_subscriber, "drop_subscriber"
+            ):
+                wrap_for_subscriber.drop_subscriber(sub_id, all_keys=True)
             subscriber.close()
         except Exception as e:
+            if wrap_for_subscriber is not None and hasattr(
+                wrap_for_subscriber, "drop_subscriber"
+            ):
+                wrap_for_subscriber.drop_subscriber(sub_id, all_keys=False)
             log.error(
                 "Failed to publish to subscriber '%s' on topic '%s': %s",
                 sub_id,
@@ -549,6 +568,72 @@ def _inspect_gpu_payload(obj: Any) -> tuple[set[str], list[torch.Tensor], bool]:
     return device_types, gpu_tensors, has_event
 
 
+class _GpuSyncWrapper:
+    """Per-subscriber GPU sync envelope builder that safely rebinds slots on IPC-republish retry."""
+
+    __slots__ = ("_pool", "_base_key", "_retained", "_stream", "_pool_lock")
+
+    def __init__(
+        self,
+        pool: "KeyedIpcEventPool",
+        base_key: str,
+        retained: tuple[torch.Tensor, ...],
+        stream: Any,
+        pool_lock: threading.Lock | None,
+    ) -> None:
+        self._pool = pool
+        self._base_key = base_key
+        self._retained = retained
+        self._stream = stream
+        self._pool_lock = pool_lock
+
+    def __call__(self, sub_id: str, payload: Any) -> _GpuSyncEnvelope:
+        key = f"{self._base_key}\0{sub_id}"
+        with self._pool_lock or nullcontext():
+            ev = self._pool.record(key, *self._retained, stream=self._stream)
+        return _GpuSyncEnvelope(payload=payload, event=ev)
+
+    def rebind_after_sanitize(
+        self, sub_id: str, prev_item: Any, new_payload: Any
+    ) -> _GpuSyncEnvelope:
+        """Reuse the already-acquired event slot after cloning IPC-received tensors.
+
+        When ``self._stream`` is set, enqueues a non-blocking GPU-side
+        ``self._stream.wait_stream(current_stream)`` before ``ev.record(self._stream)``
+        so both locally produced tensors on ``self._stream`` and cloned tensors on
+        ``current_stream`` are ordered for this subscriber and any subsequent
+        1-to-N fan-out subscribers without host stalls.
+        """
+        _, new_gpu_tensors, _ = _inspect_gpu_payload(new_payload)
+        self._retained = tuple(new_gpu_tensors)
+        if isinstance(prev_item, _GpuSyncEnvelope):
+            ev = prev_item.event
+            key = f"{self._base_key}\0{sub_id}"
+            with self._pool_lock or nullcontext():
+                if self._stream is not None:
+                    if hasattr(self._stream, "wait_stream") and cuda.is_initialized():
+                        stream_dev = getattr(self._stream, "device", None)
+                        self._stream.wait_stream(cuda.current_stream(stream_dev))
+                    ev.record(self._stream)
+                else:
+                    ev.record()
+                slot_key = (key, id(getattr(ev, "ready", ev)))
+                if self._retained:
+                    self._pool._inflight[slot_key] = (self._retained, ev)
+                else:
+                    self._pool._inflight.pop(slot_key, None)
+            return _GpuSyncEnvelope(payload=new_payload, event=ev)
+        return self(sub_id, new_payload)
+
+    def drop_subscriber(self, sub_id: str, *, all_keys: bool = True) -> None:
+        """Drop pool entries and retained tensors for a failed/evicted subscriber."""
+        with self._pool_lock or nullcontext():
+            if all_keys:
+                self._pool.drop_keys_with_suffix(f"\0{sub_id}")
+            else:
+                self._pool.drop_key(f"{self._base_key}\0{sub_id}")
+
+
 def _prepare_gpu_sync_wrapper(
     topic: str,
     data: Any,
@@ -558,7 +643,7 @@ def _prepare_gpu_sync_wrapper(
     sync_key: str | None,
     get_event_pool: Callable[[str, Any], "KeyedIpcEventPool"],
     pool_lock: threading.Lock | None = None,
-) -> Callable[[str, Any], Any] | None:
+) -> _GpuSyncWrapper | None:
     """Prepare a per-subscriber GPU sync envelope wrapper when ``data`` has GPU tensors."""
     if not has_tensor:
         return None
@@ -576,25 +661,27 @@ def _prepare_gpu_sync_wrapper(
 
     if len(event_backends) != 1:
         for backend in event_backends:
-            backend.synchronize(stream)
+            dev_set = {t.device for t in gpu_tensors if t.device.type == backend.device_type}
+            if len(dev_set) > 1:
+                for dev in dev_set:
+                    backend.synchronize(device=dev)
+            else:
+                backend.synchronize(stream)
         return None
 
     backend = event_backends[0]
+    unique_devices = {t.device for t in gpu_tensors}
+    if len(unique_devices) > 1:
+        # Payload spans multiple devices of the same backend (e.g. cuda:0 + cuda:1):
+        # a single device event cannot synchronize all devices, so sync each eagerly.
+        for dev in unique_devices:
+            backend.synchronize(device=dev)
+        return None
+
     target_device = getattr(stream, "device", None) or gpu_tensors[0].device
     pool = get_event_pool(backend.device_type, target_device)
     base_key = sync_key if sync_key is not None else topic
-    retained = tuple(gpu_tensors)
-
-    def _wrap(sub_id: str, payload: Any) -> Any:
-        key = f"{base_key}\0{sub_id}"
-        if pool_lock is not None:
-            with pool_lock:
-                ev = pool.record(key, *retained, stream=stream)
-        else:
-            ev = pool.record(key, *retained, stream=stream)
-        return _GpuSyncEnvelope(payload=payload, event=ev)
-
-    return _wrap
+    return _GpuSyncWrapper(pool, base_key, tuple(gpu_tensors), stream, pool_lock)
 
 
 # =====================================================================
@@ -1088,6 +1175,20 @@ class KeyedIpcEventPool:
         if tensors:
             self._inflight[slot_key] = (tensors, event)
         return event
+
+    def drop_key(self, key: str) -> None:
+        """Remove the pool and any retained in-flight references for ``key``."""
+        self._pools.pop(key, None)
+        stale_slots = [slot_key for slot_key in self._inflight if slot_key[0] == key]
+        for slot_key in stale_slots:
+            del self._inflight[slot_key]
+
+    def drop_keys_with_suffix(self, suffix: str) -> None:
+        """Remove all pools and retained in-flight references whose key ends with ``suffix``."""
+        for key in [k for k in self._pools if k.endswith(suffix)]:
+            self._pools.pop(key, None)
+        for slot_key in [sk for sk in self._inflight if sk[0].endswith(suffix)]:
+            del self._inflight[slot_key]
 
     def collect_cleared(self) -> int:
         """Release retained references whose events have been cleared.

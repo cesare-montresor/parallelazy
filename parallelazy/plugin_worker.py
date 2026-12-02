@@ -1295,6 +1295,20 @@ class PluginWorker:
                 get_device_ipc_backend(dev_type).synchronize()
         return all_drained
 
+    def _drop_auto_gpu_subscriber(self, plugin_id: str) -> None:
+        pools = getattr(self, "_auto_gpu_event_pools", None)
+        if not pools:
+            return
+        suffix = f"\0{plugin_id}"
+        pool_lock = getattr(self, "_auto_gpu_event_lock", None)
+        if pool_lock is not None:
+            with pool_lock:
+                for pool in pools.values():
+                    pool.drop_keys_with_suffix(suffix)
+        else:
+            for pool in pools.values():
+                pool.drop_keys_with_suffix(suffix)
+
     def _drain_auto_gpu_event_pools(self) -> None:
         pools = getattr(self, "_auto_gpu_event_pools", None)
         if not pools:
@@ -1370,6 +1384,8 @@ class PluginWorker:
                             removed.close()
                     if snapshots is not None:
                         snapshots[topic] = tuple(topic_subs.items())
+            for sub_id in dead_ids:
+                self._drop_auto_gpu_subscriber(sub_id)
 
         return delivered
     
@@ -1611,6 +1627,8 @@ class PluginWorker:
             sub.close()
         except Exception as e:
             logger.info(f"Error closing queue for topic '{topic}': {e}", exc_info=True)
+
+        self._drop_auto_gpu_subscriber(plugin_id)
 
         return True
     
