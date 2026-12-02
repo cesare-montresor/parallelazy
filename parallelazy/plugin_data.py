@@ -297,7 +297,10 @@ class CommandType(StrEnum):
 
     @classmethod
     def commands(cls) -> frozenset[str]:
-        return frozenset(cls)
+        return _ALL_COMMANDS
+
+
+_ALL_COMMANDS: frozenset[str] = frozenset(CommandType)
 
 
 @dataclass

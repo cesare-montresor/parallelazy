@@ -417,8 +417,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "target",
         nargs="?",
-        default="profile_bottlenecks.py",
-        help="Target Python script to profile (default: profile_bottlenecks.py).",
+        default=str(Path(__file__).resolve().parent / "profile_bottlenecks.py"),
+        help="Target Python script to profile (default: benchmarks/profile_bottlenecks.py).",
     )
     parser.add_argument(
         "--tools",
