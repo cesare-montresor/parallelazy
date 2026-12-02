@@ -2,12 +2,8 @@
 Plugin Worker: Subprocess handler for plugin execution.
 
 PluginWorker.run() is the entry point for each plugin subprocess.
-It creates plugin instance, handles incoming requests, and routes to handlers.
-
-Command dispatch:
-  - All incoming requests routed via @command_handler decorator
-  - Services invoked via reflection (self.plugin.method_name(*args, **kwargs))
-  - No manual if/elif chains
+It instantiates the plugin, runs lifecycle hooks, and dispatches incoming RPC
+and topic/environment callbacks.
 """
 
 
@@ -35,11 +31,15 @@ from parallelazy.plugin_data import (
     ProcessStatus,
     Queue,
     QueueDescriptor,
+    RequestEnvUpdate,
+    RequestPluginCall,
     RequestPluginErrors,
     RequestPluginStart,
     RequestPluginStatus,
     RequestPluginStop,
     RequestTopicList,
+    RequestTopicSubscribe,
+    RequestTopicUnsubscribe,
     Subscriber,
     Subscription,
     _EnvMissing,
@@ -52,13 +52,7 @@ from parallelazy.plugin_logging import (
     configure_worker_output,
     default_runtime_settings,
 )
-from parallelazy.plugin_rpc import (
-    PluginRPC,
-    RequestEnvUpdate,
-    RequestPluginCall,
-    RequestTopicSubscribe,
-    RequestTopicUnsubscribe,
-)
+from parallelazy.plugin_rpc import PluginRPC
 from parallelazy.plugin_transport import (
     KeyedIpcEventPool,
     _deliver_to_subscribers,
@@ -548,33 +542,7 @@ class PluginWorker:
             raise
 
     def _init_rpc(self) -> None:
-        """Initialize command handlers from plugin methods.
-
-            + on request
-            > method
-        
-
-            + PLUGIN_LOAD = "plugin_load"
-            + PLUGIN_START = "plugin_start"
-            + PLUGIN_STOP = "plugin_stop"
-            + PLUGIN_UNLOAD = "plugin_unload"
-            + PLUGIN_STATUS = "plugin_status"
-            - PLUGIN_STATUS_ALL = "plugin_status_all"
-            + PLUGIN_ERRORS = "plugin_errors"
-            > PLUGIN_CALL = "plugin_call"
-
-            > ENV_SET = "env_set"
-            > ENV_GET = "env_get"
-            > ENV_GET_ALL = "env_get_all"
-            > ENV_SUBSCRIBE = "env_subscribe"
-            > ENV_UNSUBSCRIBE = "env_unsubscribe"
-            + ENV_UPDATE = "env_update"
-
-            * TOPIC_SUBSCRIBE = "topic_subscribe"
-            * TOPIC_UNSUBSCRIBE = "topic_unsubscribe"
-            * TOPIC_PUBLISH = "topic_publish"
-            * TOPIC_LIST = "topic_list"
-        """
+        """Register worker-side RPC command handlers."""
         try:
             self.rpc.on_request(CommandType.PLUGIN_START, self._respond_start)
             self.rpc.on_request(CommandType.PLUGIN_STOP, self._respond_stop)

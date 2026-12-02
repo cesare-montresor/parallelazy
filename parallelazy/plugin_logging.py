@@ -9,7 +9,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, TextIO
+from typing import TextIO
 
 DEFAULT_FILE_LOG_FORMAT = "[%(elapsed)s] %(levelname)s %(message)s"
 DEFAULT_CONSOLE_LOG_FORMAT = (
@@ -88,35 +88,6 @@ class _TeeTextStream:
         self._buffer_parts: list[str] = []
         self._lock = threading.RLock()
         self._logging = threading.local()
-
-    @property
-    def encoding(self) -> str:
-        return self._stream.encoding
-
-    @property
-    def errors(self) -> str | None:
-        return self._stream.errors
-
-    @property
-    def buffer(self) -> Any:
-        return self._stream.buffer
-
-    @property
-    def name(self) -> Any:
-        return self._stream.name
-
-    @property
-    def closed(self) -> bool:
-        return self._stream.closed
-
-    def isatty(self) -> bool:
-        return self._stream.isatty()
-
-    def fileno(self) -> int:
-        return self._stream.fileno()
-
-    def writable(self) -> bool:
-        return self._stream.writable()
 
     def write(self, text: str) -> int:
         if not isinstance(text, str):

@@ -14,7 +14,7 @@ import time
 import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
 from multiprocessing.shared_memory import SharedMemory
@@ -538,7 +538,7 @@ def _inspect_gpu_payload(obj: Any) -> tuple[set[str], list[torch.Tensor], bool]:
         nonlocal has_event
         if item is None or isinstance(item, (bool, int, float, str, bytes, bytearray)):
             return
-        if isinstance(item, IpcEventCuda) or isinstance(item, IpcEvent):
+        if isinstance(item, IpcEventCuda):
             has_event = True
             return
         if isinstance(item, torch.Tensor):
@@ -562,6 +562,8 @@ def _inspect_gpu_payload(obj: Any) -> tuple[set[str], list[torch.Tensor], bool]:
         elif isinstance(item, (list, tuple, set, frozenset)):
             for v in item:
                 _walk(v)
+        elif isinstance(item, IpcEvent):
+            has_event = True
         elif dataclasses.is_dataclass(item) and not isinstance(item, type):
             for f in dataclasses.fields(item):
                 _walk(getattr(item, f.name))
@@ -733,32 +735,32 @@ class _UntrackedPosixSharedMemory:
                 self._mmap = None
 
 
+def _close_consumer_shm_entry(
+    shm: SharedMemory | _UntrackedPosixSharedMemory, view: memoryview
+) -> None:
+    with suppress(Exception):
+        view.release()
+    with suppress(Exception):
+        shm.close()
+
+
 def _cleanup_producer_shm(shm: SharedMemory, view: memoryview) -> None:
-    try:
-        view.release()
-    except Exception:
-        pass
-    try:
-        shm.close()
-    except Exception:
-        pass
-    try:
+    _close_consumer_shm_entry(shm, view)
+    with suppress(Exception):
         shm.unlink()
-    except FileNotFoundError:
-        pass
-    except Exception:
-        pass
 
 
-def _close_consumer_shm_entry(shm: SharedMemory | _UntrackedPosixSharedMemory, view: memoryview) -> None:
-    try:
-        view.release()
-    except Exception:
-        pass
-    try:
-        shm.close()
-    except Exception:
-        pass
+def _ack_reached(
+    ack_view: memoryview | None,
+    slot_idx: int,
+    ack_seq: torch.Tensor | None,
+    expected_seq: int,
+) -> bool:
+    if ack_view is not None:
+        return int(ack_view[slot_idx]) >= expected_seq
+    if ack_seq is not None:
+        return int(ack_seq[0].item()) >= expected_seq
+    return True
 
 
 def _cleanup_consumer_shm_cache() -> None:
@@ -922,10 +924,7 @@ class IpcEventCuda:
         """Return True once the consumer has called clear() for this generation and GPU work completed."""
         if self._cleared:
             return True
-        if self._ack_view is not None:
-            if int(self._ack_view[self._slot_idx]) < self._seq:
-                return False
-        elif self._ack_seq is not None and int(self._ack_seq[0].item()) < self._seq:
+        if not _ack_reached(self._ack_view, self._slot_idx, self._ack_seq, self._seq):
             return False
         if self.release.query():
             self._cleared = True
@@ -967,19 +966,12 @@ class _IpcEventSlot:
         slot_idx: int = 0,
         device: Any = None,
     ) -> None:
-        if device is not None:
-            with cuda.device(device):
-                self.produced_event = cuda.Event(interprocess=True)
-                self.consumed_event = cuda.Event(interprocess=True)
-                self.device_idx: int = cuda.current_device()
-                self.produced_handle: bytes = self.produced_event.ipc_handle()
-                self.consumed_handle: bytes = self.consumed_event.ipc_handle()
-        else:
+        with cuda.device(device) if device is not None else nullcontext():
             self.produced_event = cuda.Event(interprocess=True)
             self.consumed_event = cuda.Event(interprocess=True)
-            self.device_idx = cuda.current_device()
-            self.produced_handle = self.produced_event.ipc_handle()
-            self.consumed_handle = self.consumed_event.ipc_handle()
+            self.device_idx: int = cuda.current_device()
+            self.produced_handle: bytes = self.produced_event.ipc_handle()
+            self.consumed_handle: bytes = self.consumed_event.ipc_handle()
         self.ack_view = ack_view
         self.shm_name = shm_name
         self.slot_idx = slot_idx
@@ -993,10 +985,7 @@ class _IpcEventSlot:
     def is_free(self) -> bool:
         if self.produced_at is None:
             return True
-        if self.ack_view is not None:
-            if int(self.ack_view[self.slot_idx]) < self.expected_seq:
-                return False
-        elif self.ack_seq is not None and int(self.ack_seq[0].item()) < self.expected_seq:
+        if not _ack_reached(self.ack_view, self.slot_idx, self.ack_seq, self.expected_seq):
             return False
         return self.consumed_event.query()
 

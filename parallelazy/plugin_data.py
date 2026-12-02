@@ -21,7 +21,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field, fields, replace
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from multiprocessing.connection import Connection
 from typing import Any, Self
 
@@ -224,7 +224,7 @@ QueueRecive = QueueReceive
 class Channel:
     """
     Duplex communication channel with request/response routing.
-    Pass channel.reverse() to the other process — it's picklable.
+    Pass ``channel.remote_descriptor()`` to the other process — it's picklable.
     """
 
     def __init__(self, descriptor: QueueDescriptor | None = None) -> None:
@@ -281,8 +281,9 @@ class Channel:
 # ============================================================================
 
 
-class CommandType:
+class CommandType(StrEnum):
     """Standard commands for plugin control."""
+
     PLUGIN_LOAD = "plugin_load"
     PLUGIN_START = "plugin_start"
     PLUGIN_STOP = "plugin_stop"
@@ -304,42 +305,22 @@ class CommandType:
     TOPIC_ANNOUNCE = "topic_announce"
     TOPIC_LIST = "topic_list"
 
-    _ALL_COMMANDS = frozenset({
-        PLUGIN_LOAD,
-        PLUGIN_START,
-        PLUGIN_STOP,
-        PLUGIN_UNLOAD,
-        PLUGIN_STATUS,
-        PLUGIN_STATUS_ALL,
-        PLUGIN_ERRORS,
-        PLUGIN_CALL,
-        ENV_SET,
-        ENV_GET,
-        ENV_GET_ALL,
-        ENV_SUBSCRIBE,
-        ENV_UNSUBSCRIBE,
-        ENV_UPDATE,
-        TOPIC_SUBSCRIBE,
-        TOPIC_UNSUBSCRIBE,
-        TOPIC_ANNOUNCE,
-        TOPIC_LIST,
-    })
-
     @classmethod
     def commands(cls) -> frozenset[str]:
-        return cls._ALL_COMMANDS
+        return frozenset(cls)
 
 
 @dataclass
 class Message:
     """Base message class for all communication."""
+
     sender: str | None = None
     message_id: str | None = None
-    
+
     def copy(self) -> Self:
-        kwargs = {f.name: getattr(self, f.name) for f in fields(self)}
-        kwargs['message_id'] = None
-        return type(self)(**kwargs)
+        """Create a shallow copy with message_id reset for forwarding."""
+        return replace(self, message_id=None)
+
 
 @dataclass
 class Request(Message):
@@ -348,14 +329,9 @@ class Request(Message):
     Worker replies with Response(message_id, result=...) or Response(message_id, error=...)
     unless `one_way` is True.
     """
+
     command: str = ""
     one_way: bool = False
-
-    def copy(self) -> Self:
-        """Create a copy of the message (for forwarding/modification)."""
-        clone = type(self)(**self.__dict__)
-        clone.message_id = None  # message_id are generated at request time.
-        return clone
 
 @dataclass
 class Response(Message):
@@ -505,15 +481,7 @@ class PluginStatus:
     errors: int
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "plugin_id": self.plugin_id,
-            "state": self.state,
-            "is_running": self.is_running,
-            "subscriptions": self.subscriptions,
-            "subscribers": self.subscribers,
-            "published": self.published,
-            "errors": self.errors
-        }
+        return asdict(self)
 
 
 @dataclass
@@ -524,33 +492,6 @@ class ProcessStatus:
     process_pid: int | None
     worker_status: PluginStatus | None = None
     startup_phase: str | None = None
-
-
-
-"""
-Classes for each request command:
-    PLUGIN_LOAD = "plugin_load"
-    PLUGIN_START = "plugin_start"
-    PLUGIN_STOP = "plugin_stop"
-    PLUGIN_UNLOAD = "plugin_unload"
-    PLUGIN_STATUS = "plugin_status"
-    PLUGIN_STATUS_ALL = "plugin_status_all"
-    PLUGIN_ERRORS = "plugin_errors"
-    PLUGIN_CALL = "plugin_call"
-
-    ENV_SET = "env_set"
-    ENV_GET = "env_get"
-    ENV_GET_ALL = "env_get_all"
-    ENV_SUBSCRIBE = "env_subscribe"
-    ENV_UNSUBSCRIBE = "env_unsubscribe"
-    ENV_UPDATE = "env_update"
-
-    TOPIC_SUBSCRIBE = "topic_subscribe"
-    TOPIC_UNSUBSCRIBE = "topic_unsubscribe"
-    TOPIC_PUBLISH = "topic_publish"
-    TOPIC_LIST = "topic_list"
-
-"""
 
 
 

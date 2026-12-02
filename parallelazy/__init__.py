@@ -1,17 +1,9 @@
 """
-parallelazy Plugin System: Lightweight multiprocessing-based plugin architecture.
+parallelazy: Lightweight multiprocessing-based plugin architecture.
 
-Provides modular plugin execution with pub/sub messaging, environment variables,
-and service invocation.
-
-Main Components:
-- PluginDescriptor: Serializable plugin metadata
-- Plugin: Abstract base class for plugins
-- PluginManager: Plugin orchestration and management
-- PluginWorker: Plugin subprocess worker
-- PluginMessages: Unified IPC message protocol (Request, Response)
-- DataExchange: Unified subscription model (topics + env vars)
-- ManagerProxy: Client-side proxy for direct manager access from plugins
+Provides isolated spawn-based plugin processes with topic pub/sub messaging,
+shared environment variables, plugin RPC, PyTorch/CUDA-aware IPC, logging,
+and read-only pipeline monitoring.
 """
 
 

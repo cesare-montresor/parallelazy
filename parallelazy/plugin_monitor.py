@@ -233,13 +233,9 @@ class PipelineMonitor:
             else max(0.0, sampled_at - self._previous_sample_at)
         )
 
-        topic_metrics = self._sample_topics(state, elapsed)
+        topic_metrics = self._sample_topics(state)
         process_metrics = self._sample_processes(state)
-        environment_metrics = self._sample_environment(
-            state,
-            wall_now,
-            elapsed,
-        )
+        environment_metrics = self._sample_environment(state, elapsed)
 
         capabilities = [
             self._pipe_capability(),
@@ -273,12 +269,7 @@ class PipelineMonitor:
             "Pipe byte inspection is unsupported on this platform.",
         )
 
-    def _sample_topics(
-        self,
-        state: dict[str, Any],
-        elapsed: float | None,
-    ) -> list[TopicMetric]:
-        del elapsed
+    def _sample_topics(self, state: dict[str, Any]) -> list[TopicMetric]:
         metrics = []
         publishers = state["publishers"]
         subscribers = state["subscribers"]
@@ -505,29 +496,9 @@ class PipelineMonitor:
             )
             return None
 
-    def _sample_gpu(
-        self,
-        pids: Iterable[int],
-    ) -> tuple[int | None, float | None]:
-        pid_set = set(pids)
-        if not pid_set:
-            return None, None
-        gpu_memory_by_pid = self._snapshot_gpu_memory_by_pid()
-        if gpu_memory_by_pid is None:
-            return None, None
-        matched = [
-            gpu_memory_by_pid[pid]
-            for pid in pid_set
-            if pid in gpu_memory_by_pid
-        ]
-        if matched:
-            return sum(matched), None
-        return None, None
-
     def _sample_environment(
         self,
         state: dict[str, Any],
-        wall_now: float,
         elapsed: float | None,
     ) -> list[EnvironmentMetric]:
         metrics = []
@@ -557,7 +528,6 @@ class PipelineMonitor:
             key: int(metadata["write_count"])
             for key, metadata in state["environment"].items()
         }
-        del wall_now
         return metrics
 
     def format_report(self, snapshot: MonitoringSnapshot | None = None) -> str:

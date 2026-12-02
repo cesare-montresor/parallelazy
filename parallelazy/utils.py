@@ -99,12 +99,10 @@ def process_start_spawn(force: bool = False) -> None:
     else:
         warnings.warn(f"Expected spawn start method, got '{current}'. CUDA may be unreliable.", stacklevel=2)
 
-def camel_to_kebab(text: str) -> str:
-    s1 = re.sub('(.)([A-Z][a-z]+)', r'\1-\2', text)
-    s2 = re.sub('([a-z0-9])([A-Z])', r'\1-\2', s1)
-    return s2.lower()
+_CAMEL_RE_1 = re.compile(r"(.)([A-Z][a-z]+)")
+_CAMEL_RE_2 = re.compile(r"([a-z0-9])([A-Z])")
 
-def camel_to_snake(text: str) -> str:
-    s1 = re.sub('(.)([A-Z][a-z]+)', r'\1_\2', text)
-    s2 = re.sub('([a-z0-9])([A-Z])', r'\1_\2', s1)
-    return s2.lower()
+
+def camel_to_kebab(text: str) -> str:
+    s1 = _CAMEL_RE_1.sub(r"\1-\2", text)
+    return _CAMEL_RE_2.sub(r"\1-\2", s1).lower()
