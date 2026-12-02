@@ -1,5 +1,5 @@
 ## Keeping this file current
-Last synced: 206bcf6fc4d3b85eae15117833a8700431f5bfec
+Last synced: 662dd0b2147f1908e6b2a65359a2aeea6bcff3bb
 
 At the start of every session:
 1. Find commits since the last sync: `git log --oneline <Last synced hash>..HEAD`
@@ -88,13 +88,13 @@ At the end of every session:
 - Manager and plugin logs share a run ID. Set `work_dir`/`log_dir` before plugin loading;
   manager path changes are rejected after loading starts. `write_logs=False` creates no log
   directories or files.
-- `pyproject.toml` requires Python 3.11+; PyTorch and NumPy are the declared runtime
-  dependencies, with `monitoring` optional extras. `debugpy` is supplied by VS Code for the
-  companion integration, not packaged.
+- `pyproject.toml` requires Python 3.11+; PyTorch is the only declared runtime
+  dependency, with `monitoring`, `profiling`, and `dev` optional extras. `debugpy` is
+  supplied by VS Code for the companion integration, not packaged.
 
 ## Commands
 - Run example: `.venv/bin/python -m examples.example_quickstart` (verified).
-- Test: `.venv/bin/python -m unittest discover -s tests` (verified; 107 tests passed).
+- Test: `.venv/bin/python -m unittest discover -s tests` (verified; 108 tests passed).
 - Build distributions: `.venv/bin/python -m build` (verified).
 - Rebuild changelog: `./changelogs/changelog.sh` (`--check` verifies `CHANGELOG.md` is in sync).
 - Lint: `ruff check parallelazy tests` (configured in `pyproject.toml`).
