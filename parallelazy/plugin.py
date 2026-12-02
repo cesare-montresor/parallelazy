@@ -475,6 +475,6 @@ class Plugin:
         """Get the status of this plugin or another loaded plugin."""
         return self._worker.plugin_status(plugin_id)
 
-    def plugin_status_all(self) -> dict[str, Any]:
+    def plugin_status_all(self) -> dict[str, Any] | None:
         """Get the status of all loaded plugins."""
         return self._worker.plugin_status_all()

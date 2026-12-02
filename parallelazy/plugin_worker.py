@@ -283,7 +283,7 @@ class PluginWorker:
     ) -> None:
         """Record an error in error_log, optionally mark ERROR state, and invoke plugin.on_error."""
         self.error_log.append(str(error))
-        plugin = getattr(self, "plugin", None)
+        plugin = self.plugin
         if plugin is None:
             return
         if set_error_state:
@@ -336,20 +336,17 @@ class PluginWorker:
 
     def _wait_for_exit(self) -> None:
         """Wait for the manager's unload barrier (with timeout) so sibling workers can release IPC handles."""
-        exit_event = getattr(self, "_exit_event", None)
-        if exit_event is None:
+        if self._exit_event is None:
             return
-        timeout = getattr(self, "_exit_timeout", 10.0)
-        deadline = time.monotonic() + max(0.0, timeout)
-        parent_pid = getattr(self, "_parent_pid", None)
+        deadline = time.monotonic() + max(0.0, self._exit_timeout)
         try:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                if exit_event.wait(timeout=min(0.1, remaining)):
+                if self._exit_event.wait(timeout=min(0.1, remaining)):
                     break
-                if parent_pid is not None and os.getppid() != parent_pid:
+                if self._parent_pid is not None and os.getppid() != self._parent_pid:
                     break
         except KeyboardInterrupt:
             pass
@@ -392,12 +389,10 @@ class PluginWorker:
             logger.error(f"Failed to stop plugin: {e}", exc_info=True)
             self._record_error(e, source="on_stop")
 
-        gpu_sync = getattr(self, "_gpu_sync", None)
-        if gpu_sync is not None:
-            gpu_sync.drain_and_clear(
-                timeout=min(getattr(self, "timeout_request", 5.0), 5.0),
-                log=logger,
-            )
+        self._gpu_sync.drain_and_clear(
+            timeout=min(self.timeout_request, 5.0),
+            log=logger,
+        )
         release_device_ipc()
 
         with self._lifecycle:
@@ -405,30 +400,15 @@ class PluginWorker:
                 self.plugin._is_running = False
                 self.plugin.state = PluginState.STOPPED
             self.did_stop.set()
-            stopped = getattr(self, "_stopped", None)
-            if stopped is not None:
-                stopped.set()
+            if self._stopped is not None:
+                self._stopped.set()
             self._lifecycle.notify_all()
 
         # Let stop handlers send their responses before closing the channel.
         self.rpc.drain_commands()
 
-    def _get_topic_lock(self) -> threading.RLock:
-        lock = getattr(self, "_topic_subscribers_lock", None)
-        if lock is None:
-            lock = threading.RLock()
-            self._topic_subscribers_lock = lock
-        return lock
-
-    def _get_env_lock(self) -> threading.RLock:
-        lock = getattr(self, "_env_subscriptions_lock", None)
-        if lock is None:
-            lock = threading.RLock()
-            self._env_subscriptions_lock = lock
-        return lock
-
     def _wake_topic_listeners(self) -> list[Subscription]:
-        with self._get_topic_lock():
+        with self._topic_subscribers_lock:
             items = list(self.topic_subscriptions.items())
         for topic, subscription in items:
             try:
@@ -487,15 +467,12 @@ class PluginWorker:
             self.plugin._is_running = False
             self.plugin.state = PluginState.STOPPED
 
-        with self._get_topic_lock():
-            subscriptions = list(getattr(self, "topic_subscriptions", {}).values())
-            if hasattr(self, "topic_subscriptions"):
-                self.topic_subscriptions.clear()
-            subscriber_groups = list(getattr(self, "topic_subscribers", {}).values())
-            if hasattr(self, "topic_subscribers"):
-                self.topic_subscribers.clear()
-            if hasattr(self, "_topic_subscriber_snapshots"):
-                self._topic_subscriber_snapshots.clear()
+        with self._topic_subscribers_lock:
+            subscriptions = list(self.topic_subscriptions.values())
+            self.topic_subscriptions.clear()
+            subscriber_groups = list(self.topic_subscribers.values())
+            self.topic_subscribers.clear()
+            self._topic_subscriber_snapshots.clear()
 
         current_thread = threading.current_thread()
         for subscription in subscriptions:
@@ -522,7 +499,7 @@ class PluginWorker:
         except Exception as e:
             logger.error(f"Error closing RPC: {e}", exc_info=True)
         finally:
-            if getattr(self, "_owns_logging", False):
+            if self._owns_logging:
                 self._logging.close()
     ## ========================================================================
     # Initialization
@@ -571,9 +548,7 @@ class PluginWorker:
     # ========================================================================
 
     def _resolve_timeout(self, timeout: float | None) -> float | None:
-        if timeout is not None:
-            return timeout
-        return getattr(self, "timeout_request", 5.0)
+        return self.timeout_request if timeout is None else timeout
 
     def _wait_response(
         self,
@@ -783,7 +758,7 @@ class PluginWorker:
             timeout=timeout,
         )
 
-    def plugin_status_all(self, timeout: float | None = None) -> dict[str, ProcessStatus]:
+    def plugin_status_all(self, timeout: float | None = None) -> dict[str, ProcessStatus] | None:
         """Get the status of all loaded plugins."""
         pending: PendingRequest = self.rpc.plugin_status_all()
         return self._await_rpc(
@@ -888,7 +863,7 @@ class PluginWorker:
         self,
         wait: bool = True,
         timeout: float | None = None,
-    ) -> PendingRequest | dict:
+    ) -> PendingRequest | dict[str, Any] | None:
         """Get all environment variables."""
         pending: PendingRequest = self.rpc.env_get_all()
         if not wait:
@@ -907,9 +882,7 @@ class PluginWorker:
         timeout: float | None = None,
     ) -> bool:
         """Subscribe to environment updates and invoke callback with the value."""
-        env_lock = self._get_env_lock()
-        if not hasattr(self, "_env_initializing"):
-            self._env_initializing = {}
+        env_lock = self._env_subscriptions_lock
         with env_lock:
             self._env_initializing[var_name] = []
 
@@ -998,10 +971,9 @@ class PluginWorker:
         ):
             return False
 
-        with self._get_env_lock():
+        with self._env_subscriptions_lock:
             self.env_subscriptions.pop(var_name, None)
-            if hasattr(self, "_env_initializing"):
-                self._env_initializing.pop(var_name, None)
+            self._env_initializing.pop(var_name, None)
         return True
 
     def topic_subscribe(
@@ -1028,7 +1000,7 @@ class PluginWorker:
             return False
         if response.result:
             subscription.thread = threading.Thread(target=self._topic_listener, args=(topic,), daemon=True)
-            with self._get_topic_lock():
+            with self._topic_subscribers_lock:
                 previous = self.topic_subscriptions.get(topic)
                 self.topic_subscriptions[topic] = subscription
             if previous is not None and previous is not subscription:
@@ -1051,7 +1023,7 @@ class PluginWorker:
         timeout: float | None = None,
     ) -> bool:
         """Unsubscribe from a topic."""
-        with self._get_topic_lock():
+        with self._topic_subscribers_lock:
             subscription = self.topic_subscriptions.get(topic)
         if subscription is None:
             logger.warning("Not subscribed to topic '%s'", topic)
@@ -1068,7 +1040,7 @@ class PluginWorker:
             return False
         
         if response.result:
-            with self._get_topic_lock():
+            with self._topic_subscribers_lock:
                 self.topic_subscriptions.pop(topic, None)
             subscription.signal_stop()
             if subscription.thread is not None and subscription.thread.is_alive():
@@ -1122,27 +1094,23 @@ class PluginWorker:
     
 
     def _get_topic_announce_lock(self, topic: str) -> threading.Lock:
-        with self._get_topic_lock():
-            locks = getattr(self, "_topic_announce_locks", None)
-            if locks is None:
-                locks = {}
-                self._topic_announce_locks = locks
-            lock = locks.get(topic)
+        with self._topic_subscribers_lock:
+            lock = self._topic_announce_locks.get(topic)
             if lock is None:
                 lock = threading.Lock()
-                locks[topic] = lock
+                self._topic_announce_locks[topic] = lock
             return lock
 
     def topic_announce(self, topic: str, timeout: float | None = None) -> bool:
         """Announce a topic to manager and sync subscribers."""
         # Fast path: already announced
-        with self._get_topic_lock():
+        with self._topic_subscribers_lock:
             if topic in self.topic_published:
                 return True
 
         # Serialize concurrent first-time announcements for the same topic
         with self._get_topic_announce_lock(topic):
-            with self._get_topic_lock():
+            with self._topic_subscribers_lock:
                 if topic in self.topic_published:
                     return True
 
@@ -1156,7 +1124,7 @@ class PluginWorker:
 
             manager_subscribers: dict[str, Subscriber] = response.result or {}
 
-            with self._get_topic_lock():
+            with self._topic_subscribers_lock:
                 if topic not in self.topic_subscribers:
                     self.topic_subscribers[topic] = {}
                 topic_subscribers = self.topic_subscribers[topic]
@@ -1167,18 +1135,9 @@ class PluginWorker:
                         topic_subscribers[sub.plugin_id] = sub
                     else:
                         sub.close()
-                snapshots = getattr(self, "_topic_subscriber_snapshots", None)
-                if snapshots is not None:
-                    snapshots[topic] = tuple(topic_subscribers.items())
+                self._topic_subscriber_snapshots[topic] = tuple(topic_subscribers.items())
 
             return True
-
-    def _get_gpu_sync(self) -> _AutoGpuSyncManager:
-        gpu_sync = getattr(self, "_gpu_sync", None)
-        if gpu_sync is None:
-            gpu_sync = _AutoGpuSyncManager()
-            self._gpu_sync = gpu_sync
-        return gpu_sync
 
     def drain_gpu_sync(
         self,
@@ -1187,10 +1146,7 @@ class PluginWorker:
         synchronize: bool = False,
     ) -> bool:
         """Wait for all transparent GPU topic-sync pools to drain within ``timeout``."""
-        gpu_sync = getattr(self, "_gpu_sync", None)
-        if gpu_sync is None:
-            return True
-        return gpu_sync.drain(timeout=timeout, synchronize=synchronize)
+        return self._gpu_sync.drain(timeout=timeout, synchronize=synchronize)
 
     def topic_publish(
         self,
@@ -1205,23 +1161,19 @@ class PluginWorker:
             if not self.topic_announce(topic):
                 return 0
 
-        snapshots = getattr(self, "_topic_subscriber_snapshots", None)
-        subscribers = snapshots.get(topic) if snapshots is not None else None
+        subscribers = self._topic_subscriber_snapshots.get(topic)
         if subscribers is None:
             with self._topic_subscribers_lock:
                 subscribers = tuple(self.topic_subscribers.get(topic, {}).items())
-                if snapshots is not None:
-                    snapshots[topic] = subscribers
+                self._topic_subscriber_snapshots[topic] = subscribers
         if not subscribers:
             return 0
 
         data, has_tensor = sanitize_for_ipc_with_info(data, probe_cuda_ipc=False)
 
-        effective_sync = (
-            getattr(self, "_auto_sync_gpu", False) if sync_gpu is None else sync_gpu
-        )
+        effective_sync = self._auto_sync_gpu if sync_gpu is None else sync_gpu
         wrap_for_subscriber = (
-            self._get_gpu_sync().prepare_wrapper(
+            self._gpu_sync.prepare_wrapper(
                 topic,
                 data,
                 has_tensor=has_tensor,
@@ -1249,12 +1201,9 @@ class PluginWorker:
                         removed = topic_subs.pop(sub_id, None)
                         if removed is not None:
                             removed.close()
-                    if snapshots is not None:
-                        snapshots[topic] = tuple(topic_subs.items())
-            gpu_sync = getattr(self, "_gpu_sync", None)
-            if gpu_sync is not None:
-                for sub_id in dead_ids:
-                    gpu_sync.drop_subscriber(sub_id)
+                    self._topic_subscriber_snapshots[topic] = tuple(topic_subs.items())
+            for sub_id in dead_ids:
+                self._gpu_sync.drop_subscriber(sub_id)
 
         return delivered
     
@@ -1275,7 +1224,7 @@ class PluginWorker:
     
     def _respond_status(self, rpc: PluginRPC, req: RequestPluginStatus) -> PluginStatus:
         """Get plugin status."""
-        with self._get_topic_lock():
+        with self._topic_subscribers_lock:
             num_subscription = len(self.topic_subscriptions)
             num_subscribers = sum(len(subs) for subs in self.topic_subscribers.values())
             num_published = len(self.topic_published)
@@ -1327,10 +1276,9 @@ class PluginWorker:
         var_name = req.name
         if var_name is None:
             return False
-        with self._get_env_lock():
-            initializing = getattr(self, "_env_initializing", None)
-            if initializing is not None and var_name in initializing:
-                initializing[var_name].append(req.value)
+        with self._env_subscriptions_lock:
+            if var_name in self._env_initializing:
+                self._env_initializing[var_name].append(req.value)
                 return True
             callback = self.env_subscriptions.get(var_name)
         if callback is None:
@@ -1364,7 +1312,7 @@ class PluginWorker:
     def _topic_listener(self, topic: str) -> None:
         """Background thread: listen for messages from topic subscriptions. one thread each"""
         self.did_start.wait()  # Ensure plugin has started before processing messages
-        with getattr(self, "_topic_subscribers_lock", threading.RLock()):
+        with self._topic_subscribers_lock:
             registered = self.topic_subscriptions.get(topic)
         if registered is None:
             return
@@ -1464,9 +1412,7 @@ class PluginWorker:
                 self.topic_subscribers[topic] = {}
             previous = self.topic_subscribers[topic].get(plugin_id)
             self.topic_subscribers[topic][plugin_id] = sub
-            snapshots = getattr(self, "_topic_subscriber_snapshots", None)
-            if snapshots is not None:
-                snapshots[topic] = tuple(self.topic_subscribers[topic].items())
+            self._topic_subscriber_snapshots[topic] = tuple(self.topic_subscribers[topic].items())
         if previous is not None and previous is not sub:
             previous.close()
 
@@ -1488,9 +1434,7 @@ class PluginWorker:
             if plugin_id not in self.topic_subscribers[topic]:
                 return True
             sub = self.topic_subscribers[topic].pop(plugin_id)
-            snapshots = getattr(self, "_topic_subscriber_snapshots", None)
-            if snapshots is not None:
-                snapshots[topic] = tuple(self.topic_subscribers[topic].items())
+            self._topic_subscriber_snapshots[topic] = tuple(self.topic_subscribers[topic].items())
             still_subscribed = any(
                 plugin_id in subs for subs in self.topic_subscribers.values()
             )
@@ -1500,16 +1444,14 @@ class PluginWorker:
         except Exception as e:
             logger.info(f"Error closing queue for topic '{topic}': {e}", exc_info=True)
 
-        gpu_sync = getattr(self, "_gpu_sync", None)
-        if gpu_sync is not None:
-            gpu_sync.drop_subscriber(
-                plugin_id, topic=topic if still_subscribed else None
-            )
+        self._gpu_sync.drop_subscriber(
+            plugin_id, topic=topic if still_subscribed else None
+        )
 
         return True
     
     def _request_topic_list(self, rpc: PluginRPC, req: RequestTopicList) -> list:
         """Handle topic list request."""
-        with self._get_topic_lock():
+        with self._topic_subscribers_lock:
             return sorted(self.topic_published)
     

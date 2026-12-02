@@ -14,6 +14,7 @@ from parallelazy.plugin_data import (
 )
 from parallelazy.plugin_manager import PluginInfo, PluginManager
 from parallelazy.plugin_rpc import PluginRPC
+from parallelazy.plugin_transport import _AutoGpuSyncManager
 from parallelazy.plugin_worker import PluginWorker
 
 
@@ -77,10 +78,18 @@ def _make_worker(plugin):
     worker = PluginWorker.__new__(PluginWorker)
     worker.plugin_id = "test-plugin"
     worker.rpc = _FakeRPC()
+    worker.timeout_request = 5.0
+    worker._auto_sync_gpu = False
+    worker._gpu_sync = _AutoGpuSyncManager()
     worker.error_log = []
     worker.main_thread = None
     worker._is_running = False
     worker._initialized = threading.Event()
+    worker._stopped = None
+    worker._exit_event = None
+    worker._exit_timeout = 10.0
+    worker._parent_pid = None
+    worker._owns_logging = False
     worker._startup_phase = SimpleNamespace(
         value=int(PluginStartupPhase.INITIALIZING)
     )
@@ -91,7 +100,15 @@ def _make_worker(plugin):
     worker._start_in_progress = False
     worker._start_complete = False
     worker._active_callbacks = 0
+    worker.topic_published = set()
     worker.topic_subscriptions = {}
+    worker.topic_subscribers = {}
+    worker._topic_subscriber_snapshots = {}
+    worker._topic_subscribers_lock = threading.RLock()
+    worker._topic_announce_locks = {}
+    worker.env_subscriptions = {}
+    worker._env_subscriptions_lock = threading.RLock()
+    worker._env_initializing = {}
     worker.plugin = plugin
     return worker
 
