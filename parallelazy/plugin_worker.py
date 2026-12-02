@@ -13,8 +13,10 @@ Command dispatch:
 
 import importlib
 import logging
+import os
 import selectors
 import threading
+import time
 import traceback
 from collections.abc import Callable
 from multiprocessing.sharedctypes import Synchronized
@@ -101,6 +103,8 @@ class PluginWorker:
         startup_phase: Synchronized | None = None,
         init_error_conn: Any = None,
         stopped: Event | None = None,
+        exit_event: Event | None = None,
+        exit_timeout: float = 10.0,
     ) -> None:
         """
         Entry point for plugin subprocess.
@@ -140,6 +144,8 @@ class PluginWorker:
                 logging_session=logging_session,
                 startup_phase=startup_phase,
                 stopped=stopped,
+                exit_event=exit_event,
+                exit_timeout=exit_timeout,
             )
             if init_error_conn is not None:
                 try:
@@ -182,6 +188,8 @@ class PluginWorker:
         logging_session: LoggingSession | None = None,
         startup_phase: Synchronized | None = None,
         stopped: Event | None = None,
+        exit_event: Event | None = None,
+        exit_timeout: float = 10.0,
     ):
         """Initialize worker."""
 
@@ -199,6 +207,9 @@ class PluginWorker:
         self._is_running = False
         self._initialized: Event = initialized
         self._stopped: Event | None = stopped
+        self._exit_event: Event | None = exit_event
+        self._exit_timeout: float = exit_timeout
+        self._parent_pid: int = os.getppid()
         self._startup_phase = startup_phase
         self._logging = logging_session
         self._owns_logging = owns_logging
@@ -319,9 +330,30 @@ class PluginWorker:
 
             self._stop_requested.wait()
             self._finish_stop()
+            self._wait_for_exit()
         finally:
             logger.info("Worker stopped")
             self.shutdown()
+
+    def _wait_for_exit(self) -> None:
+        """Wait for the manager's unload barrier (with timeout) so sibling workers can release IPC handles."""
+        exit_event = getattr(self, "_exit_event", None)
+        if exit_event is None:
+            return
+        timeout = getattr(self, "_exit_timeout", 10.0)
+        deadline = time.monotonic() + max(0.0, timeout)
+        parent_pid = getattr(self, "_parent_pid", None)
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if exit_event.wait(timeout=min(0.1, remaining)):
+                    break
+                if parent_pid is not None and os.getppid() != parent_pid:
+                    break
+        except KeyboardInterrupt:
+            pass
 
     def wait_for_stop(self, timeout: float | None = None) -> bool:
         """Wait until a stop has been requested; useful inside a blocking main()."""

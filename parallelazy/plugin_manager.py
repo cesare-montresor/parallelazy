@@ -82,6 +82,7 @@ class PluginInfo:
     stop_confirmed: bool = False
     startup_phase: Synchronized | None = None
     stopped_event: Any | None = None
+    exit_event: Any | None = None
 
 class PluginManager:
     """
@@ -447,6 +448,7 @@ class PluginManager:
         plugin_info = None
         init_error_r = None
         init_error_w = None
+        exit_event = None
         loaded = False
         try:
             runtime_settings = self._plugin_runtime_settings(descriptor)
@@ -457,6 +459,8 @@ class PluginManager:
             initialized.clear()  # Ensure not set
             stopped_event = mp.Event()
             stopped_event.clear()
+            exit_event = mp.Event()
+            exit_event.clear()
             startup_phase = mp.Value("i", PluginStartupPhase.NOT_STARTED)
             init_error_r, init_error_w = mp.Pipe(duplex=False)
 
@@ -473,6 +477,8 @@ class PluginManager:
                     startup_phase,
                     init_error_w,
                     stopped_event,
+                    exit_event,
+                    self.timeout_start,
                 ),
                 name=f"plugin-{plugin_id}"
             )
@@ -486,6 +492,7 @@ class PluginManager:
                 options=options,
                 startup_phase=startup_phase,
                 stopped_event=stopped_event,
+                exit_event=exit_event,
             )
             with self._plugins_lock:
                 self._plugins[plugin_id] = plugin_info
@@ -540,6 +547,8 @@ class PluginManager:
                     except Exception:
                         pass
             if not loaded:
+                if exit_event is not None:
+                    exit_event.set()
                 if process is not None and process.pid is not None:
                     if process.is_alive():
                         process.terminate()
@@ -715,6 +724,8 @@ class PluginManager:
 
             if info is not None:
                 process = info.process
+                if info.exit_event is not None:
+                    info.exit_event.set()
                 info.rpc.shutdown()  # Clean up RPC resources
 
                 process.join(timeout=self.timeout_start)
@@ -783,10 +794,17 @@ class PluginManager:
     def unload_all_plugins(self, parallel: bool = True) -> None:
         """Shut down the plugin manager and all plugins."""
         self.disable_monitoring()
-        release_cuda_ipc()
         self.stop_all_plugins(parallel=parallel)
+        release_cuda_ipc()
         with self._plugins_lock:
             plugin_ids = list(self._plugins.keys())
+            exit_events = [
+                info.exit_event
+                for info in self._plugins.values()
+                if info.exit_event is not None
+            ]
+        for exit_event in exit_events:
+            exit_event.set()
         if parallel and len(plugin_ids) > 1:
             with ThreadPoolExecutor(
                 max_workers=len(plugin_ids),
@@ -1085,7 +1103,7 @@ class PluginManager:
             }
         for plugin_id, rpc in rpc_by_plugin.items():
             try:
-                rpc.env_update(name, value)
+                rpc.env_notify(name, value)
             except Exception as e:
                 self.logger.debug(
                     "Failed to notify plugin %s about environment variable %s: %s",

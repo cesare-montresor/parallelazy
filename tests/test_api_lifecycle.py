@@ -234,6 +234,22 @@ class ApiLifecycleTests(unittest.TestCase):
             finally:
                 manager.close()
 
+    def test_two_phase_stop_barrier_keeps_stopped_worker_alive_until_unload(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with make_manager(tmpdir, timeout_start=5.0) as manager:
+                fast_desc = EchoPlugin.Descriptor("1.0.0", "tests", name="fast-stop")
+                self.assertTrue(manager.load_plugin(fast_desc))
+                self.assertTrue(manager.start_plugin("fast-stop"))
+                pid = manager.plugin_status("fast-stop").process_pid
+
+                self.assertTrue(manager.stop_plugin("fast-stop"))
+                # Worker finished on_stop() and release_cuda_ipc(), but stays alive
+                # at the exit barrier until unloaded.
+                self.assertTrue(is_pid_alive(pid))
+
+                self.assertTrue(manager.unload_plugin("fast-stop"))
+                wait_until(lambda: not is_pid_alive(pid), message="worker pid still alive after unload")
+
 
 if __name__ == "__main__":
     unittest.main()

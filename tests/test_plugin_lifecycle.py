@@ -454,6 +454,36 @@ class PluginLifecycleTests(unittest.TestCase):
         self.assertEqual(plugin.stop_order.count("main"), 1)
         self.assertEqual(plugin.stop_order.count("stop"), 1)
 
+    def test_worker_exit_barrier_waits_for_release_and_respects_timeout(self):
+        # 1. Worker waits at exit_event after on_stop() until released.
+        plugin = _LifecyclePlugin(None)
+        worker = _make_worker(plugin)
+        exit_event = threading.Event()
+        worker._exit_event = exit_event
+        worker._exit_timeout = 5.0
+        worker_thread = self._start_worker(worker)
+
+        self.assertTrue(worker.start())
+        self.assertTrue(worker.stop(wait=True))
+        self.assertTrue(worker.did_stop.is_set())
+        self.assertTrue(worker_thread.is_alive(), "Worker exited before exit_event was released")
+
+        exit_event.set()
+        worker_thread.join(timeout=2)
+        self.assertFalse(worker_thread.is_alive())
+
+        # 2. Worker exits automatically after exit_timeout even if exit_event is never set.
+        plugin2 = _LifecyclePlugin(None)
+        worker2 = _make_worker(plugin2)
+        worker2._exit_event = threading.Event()
+        worker2._exit_timeout = 0.15
+        worker_thread2 = self._start_worker(worker2)
+
+        self.assertTrue(worker2.start())
+        self.assertTrue(worker2.stop(wait=True))
+        worker_thread2.join(timeout=2)
+        self.assertFalse(worker_thread2.is_alive())
+
     def test_rpc_drain_sends_stop_response_before_closing_channel(self):
         manager_channel = Channel()
         worker_channel = Channel(manager_channel.remote_descriptor())

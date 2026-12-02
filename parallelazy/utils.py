@@ -35,9 +35,9 @@ def get_debugpy() -> Any:
             return None
 
 def is_debugpy_attached() -> bool:
-    debugpy = get_debugpy()
-    if debugpy:
-        return debugpy.is_client_connected()
+    debugpy = sys.modules.get("debugpy")
+    if debugpy is not None:
+        return bool(debugpy.is_client_connected())
     return False
 
 def get_debugpy_path() -> str | None:

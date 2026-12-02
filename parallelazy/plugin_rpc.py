@@ -299,6 +299,32 @@ class PluginCoreRPC:
             pending_request.set_error(e)
             return pending_request
         return pending_request
+
+    def notify(self, req: Request) -> bool:
+        """Send a fire-and-forget request that does not allocate a PendingRequest or expect a Response."""
+        req.one_way = True
+        if req.sender is None:
+            req.sender = self.plugin_id
+        if not self._running or self._disconnected:
+            return False
+        try:
+            self.channel.send(req)
+            return True
+        except RuntimeError as e:
+            if _is_ipc_republish_error(e):
+                req = sanitize_for_ipc(req)
+                try:
+                    self.channel.send(req)
+                    return True
+                except Exception as retry_err:
+                    if isinstance(retry_err, (EOFError, OSError, BrokenPipeError, ValueError)):
+                        self._disconnected = True
+                    return False
+            return False
+        except Exception as e:
+            if isinstance(e, (EOFError, OSError, BrokenPipeError, ValueError)):
+                self._disconnected = True
+            return False
     
     def respond(self, req: Request, result: Any = None, error: Any = None) -> None:
         """
@@ -415,7 +441,8 @@ class PluginCoreRPC:
                         cmd,
                         self.plugin_id,
                     )
-                    self.respond(req, error="RPC endpoint is stopping")
+                    if not req.one_way:
+                        self.respond(req, error="RPC endpoint is stopping")
                     return
                 self._active_commands[cmd] = self._active_commands.get(cmd, 0) + 1
 
@@ -435,7 +462,8 @@ class PluginCoreRPC:
                 raise
         except Exception as e:
             logger.error(f"Request handler error: {req} {e}", exc_info=True)
-            self.respond(req, error=e)
+            if not req.one_way:
+                self.respond(req, error=e)
 
     def _command_finished(self, command: str) -> None:
         with self._commands_condition:
@@ -490,7 +518,8 @@ class PluginCoreRPC:
                     exc_info=True,
                 )
 
-            self.respond(req, result=result, error=error)
+            if not req.one_way:
+                self.respond(req, result=result, error=error)
         finally:
             self._command_finished(cmd)
         
@@ -720,6 +749,14 @@ class PluginEnvRPC(PluginCoreRPC):
         except Exception as e:
             logger.error(f"Failed to notify update env variable '{var_name}': {e}")
             return self._failed_request(e)
+
+    def env_notify(self, var_name: str, value: Any = None) -> bool:
+        """Send a one-way environment variable update notification (no Response round-trip)."""
+        try:
+            return self.notify(RequestEnvUpdate(name=var_name, value=value, one_way=True))
+        except Exception as e:
+            logger.error(f"Failed to notify update env variable '{var_name}': {e}")
+            return False
 
 class PluginTopicRPC(PluginCoreRPC):
     # ========================================================================

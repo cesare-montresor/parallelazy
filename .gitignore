@@ -2,6 +2,7 @@
 __pycache__/
 *.py[codz]
 *$py.class
+profile_reports/*
 
 # C extensions
 *.so

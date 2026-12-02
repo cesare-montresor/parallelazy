@@ -35,6 +35,15 @@ monitoring = [
     "psutil",
     "nvidia-ml-py",
 ]
+profiling = [
+    "py-spy",
+    "pyinstrument",
+    "viztracer",
+    "scalene",
+    "memray; sys_platform != 'win32'",
+    "line-profiler",
+    "snakeviz",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

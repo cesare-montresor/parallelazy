@@ -2,8 +2,10 @@ import atexit
 import copy
 import dataclasses
 import gc
+import importlib
 import itertools
 import logging
+import mmap
 import os
 import threading
 import time
@@ -346,9 +348,44 @@ def _deliver_to_subscribers(
 _SLOT_ID_COUNTER = itertools.count(1)
 _CONSUMER_CACHE_LOCK = threading.Lock()
 _CONSUMER_EVENT_CACHE: OrderedDict[tuple[int, int], tuple[cuda.Event, cuda.Event]] = OrderedDict()
-_CONSUMER_SHM_CACHE: OrderedDict[str, tuple[SharedMemory, memoryview]] = OrderedDict()
+_CONSUMER_SHM_CACHE: OrderedDict[str, tuple["SharedMemory | _UntrackedPosixSharedMemory", memoryview]] = OrderedDict()
 _MAX_CONSUMER_EVENT_CACHE = 4096
 _MAX_CONSUMER_SHM_CACHE = 512
+
+
+class _UntrackedPosixSharedMemory:
+    """Read-write view of an existing POSIX shared memory block without resource_tracker registration.
+
+    Used on Python < 3.13 (where ``SharedMemory(..., track=False)`` does not exist)
+    so consumer workers never register or unregister the producer's shared memory
+    name in the shared parent ``resource_tracker``.
+    """
+
+    __slots__ = ("_mmap", "buf")
+
+    def __init__(self, shm_name: str) -> None:
+        posixshmem = importlib.import_module("_posixshmem")
+        name = shm_name if shm_name.startswith("/") else f"/{shm_name}"
+        fd = posixshmem.shm_open(name, os.O_RDWR, mode=0o600)
+        try:
+            size = os.fstat(fd).st_size
+            mm = mmap.mmap(fd, size)
+        finally:
+            os.close(fd)
+        self._mmap: mmap.mmap | None = mm
+        self.buf: memoryview | None = memoryview(mm)
+
+    def close(self) -> None:
+        if self.buf is not None:
+            try:
+                self.buf.release()
+            finally:
+                self.buf = None
+        if self._mmap is not None:
+            try:
+                self._mmap.close()
+            finally:
+                self._mmap = None
 
 
 def _cleanup_producer_shm(shm: SharedMemory, view: memoryview) -> None:
@@ -368,7 +405,7 @@ def _cleanup_producer_shm(shm: SharedMemory, view: memoryview) -> None:
         pass
 
 
-def _close_consumer_shm_entry(shm: SharedMemory, view: memoryview) -> None:
+def _close_consumer_shm_entry(shm: SharedMemory | _UntrackedPosixSharedMemory, view: memoryview) -> None:
     try:
         view.release()
     except Exception:
@@ -391,18 +428,13 @@ def _cleanup_consumer_shm_cache() -> None:
 atexit.register(_cleanup_consumer_shm_cache)
 
 
-def _open_consumer_shm_untracked(shm_name: str) -> SharedMemory:
+def _open_consumer_shm_untracked(shm_name: str) -> SharedMemory | _UntrackedPosixSharedMemory:
     try:
         return SharedMemory(name=shm_name, create=False, track=False)  # type: ignore[call-arg]
     except TypeError:
-        shm = SharedMemory(name=shm_name, create=False)
-        try:
-            from multiprocessing import resource_tracker
-
-            resource_tracker.unregister(getattr(shm, "_name", f"/{shm_name}"), "shared_memory")
-        except Exception:
-            pass
-        return shm
+        if os.name == "posix":
+            return _UntrackedPosixSharedMemory(shm_name)
+        return SharedMemory(name=shm_name, create=False)
 
 
 def _reconstruct_cached_ipc_event(

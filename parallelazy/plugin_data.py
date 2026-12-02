@@ -343,10 +343,12 @@ class Message:
 @dataclass
 class Request(Message):
     """
-    Unified request for all operations.ada
+    Unified request for all operations.
     Worker replies with Response(message_id, result=...) or Response(message_id, error=...)
+    unless `one_way` is True.
     """
     command: str = ""
+    one_way: bool = False
 
     def copy(self) -> Self:
         """Create a copy of the message (for forwarding/modification)."""

@@ -1,3 +1,4 @@
+import os
 import tempfile
 import threading
 import time
@@ -271,6 +272,54 @@ class ApiIpcTransportTests(unittest.TestCase):
                 )
 
                 manager.env_set("cuda.val", None)
+
+
+class UntrackedShmFallbackTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX shared memory fallback test")
+    def test_open_consumer_shm_untracked_pre313_posix_avoids_resource_tracker(self):
+        from multiprocessing import resource_tracker
+        from multiprocessing.shared_memory import SharedMemory
+        from unittest.mock import patch
+
+        from parallelazy import plugin_transport
+
+        producer = SharedMemory(create=True, size=64)
+        producer_view = memoryview(producer.buf).cast("q")
+        try:
+            producer_view[0] = 42
+            producer_view[1] = 99
+
+            def _pre313_shm(*args, **kwargs):
+                if "track" in kwargs:
+                    raise TypeError("SharedMemory.__init__() got an unexpected keyword argument 'track'")
+                return SharedMemory(*args, **kwargs)
+
+            with (
+                patch.object(plugin_transport, "SharedMemory", side_effect=_pre313_shm),
+                patch.object(resource_tracker, "register") as mock_register,
+                patch.object(resource_tracker, "unregister") as mock_unregister,
+            ):
+                consumer = plugin_transport._open_consumer_shm_untracked(producer.name)
+                try:
+                    self.assertIsInstance(consumer, plugin_transport._UntrackedPosixSharedMemory)
+                    self.assertIsNotNone(consumer.buf)
+                    consumer_view = memoryview(consumer.buf).cast("q")
+                    try:
+                        self.assertEqual(consumer_view[0], 42)
+                        self.assertEqual(consumer_view[1], 99)
+                        consumer_view[2] = 12345
+                        self.assertEqual(producer_view[2], 12345)
+                    finally:
+                        plugin_transport._close_consumer_shm_entry(consumer, consumer_view)
+                finally:
+                    consumer.close()
+
+                mock_register.assert_not_called()
+                mock_unregister.assert_not_called()
+        finally:
+            producer_view.release()
+            producer.close()
+            producer.unlink()
 
 
 if __name__ == "__main__":
