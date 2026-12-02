@@ -10,11 +10,12 @@ import math
 import os
 import threading
 import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from multiprocessing.sharedctypes import Synchronized
 from queue import Queue as WorkQueue
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import torch.multiprocessing as mp
 
@@ -55,10 +56,8 @@ from parallelazy.plugin_logging import (
 )
 from parallelazy.plugin_rpc import PluginRPC
 from parallelazy.plugin_transport import (
-    KeyedIpcEventPool,
+    _AutoGpuSyncManager,
     _deliver_to_subscribers,
-    _prepare_gpu_sync_wrapper,
-    get_device_ipc_backend,
     release_device_ipc,
     sanitize_for_ipc,
     sanitize_for_ipc_with_info,
@@ -69,6 +68,19 @@ from parallelazy.utils import (
     process_start_spawn,
     setup_worker_debugging_env,
 )
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def _validate_positive_number(name: str, value: Any, *, allow_none: bool = False) -> None:
+    if allow_none and value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        suffix = " or None" if allow_none else ""
+        raise TypeError(f"{name} must be a number{suffix}")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and greater than zero")
 
 
 @dataclass
@@ -131,23 +143,10 @@ class PluginManager:
             raise TypeError("auto_sync_gpu must be a bool")
         if isinstance(log_level, bool) or not isinstance(log_level, int):
             raise TypeError("log_level must be an integer logging level")
-        if (
-            isinstance(timeout_initialize, bool)
-            or not isinstance(timeout_initialize, (int, float))
-        ):
-            raise TypeError("timeout_initialize must be a number")
-        if not math.isfinite(timeout_initialize) or timeout_initialize <= 0:
-            raise ValueError("timeout_initialize must be finite and greater than zero")
-        if timeout_debugger_attach is not None:
-            if (
-                isinstance(timeout_debugger_attach, bool)
-                or not isinstance(timeout_debugger_attach, (int, float))
-            ):
-                raise TypeError("timeout_debugger_attach must be a number or None")
-            if not math.isfinite(timeout_debugger_attach) or timeout_debugger_attach <= 0:
-                raise ValueError(
-                    "timeout_debugger_attach must be finite and greater than zero"
-                )
+        _validate_positive_number("timeout_initialize", timeout_initialize)
+        _validate_positive_number(
+            "timeout_debugger_attach", timeout_debugger_attach, allow_none=True
+        )
 
         self._work_dir = resolve_directory(work_dir or os.getcwd())
         self._log_dir_setting = log_dir
@@ -190,8 +189,7 @@ class PluginManager:
         self.timeout_debugger_attach = timeout_debugger_attach
         self.write_logs = write_logs
         self.auto_sync_gpu = auto_sync_gpu
-        self._auto_gpu_event_pools: dict[tuple[str, Any], KeyedIpcEventPool] = {}
-        self._auto_gpu_event_lock = threading.Lock()
+        self._gpu_sync = _AutoGpuSyncManager()
         self._env_update_queue: WorkQueue = WorkQueue()
         self._env_dispatcher_stop = object()
         self._env_dispatcher = threading.Thread(
@@ -309,12 +307,29 @@ class PluginManager:
         )
 
 
+    @staticmethod
+    def _run_batch(
+        items: Sequence[_T],
+        key_fn: Callable[[_T], str],
+        action: Callable[[_T], _R],
+        *,
+        parallel: bool,
+        thread_name_prefix: str,
+    ) -> dict[str, _R]:
+        if parallel and len(items) > 1:
+            with ThreadPoolExecutor(
+                max_workers=len(items),
+                thread_name_prefix=thread_name_prefix,
+            ) as executor:
+                futures = [(key_fn(item), executor.submit(action, item)) for item in items]
+                return {key: future.result() for key, future in futures}
+        return {key_fn(item): action(item) for item in items}
+
     def load_plugins(
         self,
         descriptors: list[PluginDescriptor],
         parallel: bool = True,
     ) -> dict[str, bool]:
-
         """
         Load and initialize multiple plugins.
         
@@ -325,24 +340,13 @@ class PluginManager:
         Returns:
             Mapping of plugin IDs to whether each plugin loaded successfully.
         """
-
-        if parallel:
-            with ThreadPoolExecutor(
-                max_workers=max(1, len(descriptors)),
-                thread_name_prefix="plugin-load",
-            ) as executor:
-                futures = [
-                    (descriptor.name, executor.submit(self.load_plugin, descriptor))
-                    for descriptor in descriptors
-                ]
-                return {
-                    plugin_id: future.result()
-                    for plugin_id, future in futures
-                }
-        return {
-            descriptor.name: self.load_plugin(descriptor)
-            for descriptor in descriptors
-        }
+        return self._run_batch(
+            descriptors,
+            lambda d: d.name,
+            self.load_plugin,
+            parallel=parallel,
+            thread_name_prefix="plugin-load",
+        )
 
     def _wait_for_worker_ready(
         self,
@@ -617,23 +621,13 @@ class PluginManager:
         Returns:
             Mapping of plugin IDs to whether each plugin started successfully.
         """
-        if parallel:
-            with ThreadPoolExecutor(
-                max_workers=max(1, len(plugin_ids)),
-                thread_name_prefix="plugin-start",
-            ) as executor:
-                futures = [
-                    (plugin_id, executor.submit(self.start_plugin, plugin_id))
-                    for plugin_id in plugin_ids
-                ]
-                return {
-                    plugin_id: future.result()
-                    for plugin_id, future in futures
-                }
-        return {
-            plugin_id: self.start_plugin(plugin_id)
-            for plugin_id in plugin_ids
-        }
+        return self._run_batch(
+            plugin_ids,
+            lambda pid: pid,
+            self.start_plugin,
+            parallel=parallel,
+            thread_name_prefix="plugin-start",
+        )
         
     
     def _wait_for_graceful_stop(self, info: PluginInfo, timeout: float) -> bool:
@@ -753,6 +747,16 @@ class PluginManager:
             self.logger.error(f"Error unloading plugin {plugin_id}: {e}", exc_info=True)
             return False
 
+    def _remove_topic_subscriber_locked(self, topic: str, plugin_id: str) -> None:
+        topic_subs = self._topic_subscribers.get(topic)
+        if topic_subs is None:
+            return
+        removed = topic_subs.pop(plugin_id, None)
+        if removed is not None:
+            removed.close()
+        if not topic_subs:
+            del self._topic_subscribers[topic]
+
     def _cleanup_plugin_registrations(self, plugin_id: str) -> None:
         with self._plugins_lock:
             for env, plugins in list(self._env_subscribers.items()):
@@ -761,19 +765,15 @@ class PluginManager:
                 if not plugins:
                     del self._env_subscribers[env]
 
-            for topic, topic_subs in list(self._topic_subscribers.items()):
-                removed = topic_subs.pop(plugin_id, None)
-                if removed is not None:
-                    removed.close()
-                if not topic_subs:
-                    del self._topic_subscribers[topic]
+            for topic in list(self._topic_subscribers.keys()):
+                self._remove_topic_subscriber_locked(topic, plugin_id)
 
             for topic, publisher in list(self._topic_publishers.items()):
                 if publisher == plugin_id:
                     del self._topic_publishers[topic]
 
-        self._drop_auto_gpu_subscriber(plugin_id)
-        
+        self._gpu_sync.drop_subscriber(plugin_id)
+
     def start_all_plugins(self, parallel: bool = True) -> dict[str, bool]:
         """Start all loaded plugins and return each plugin's result."""
         with self._plugins_lock:
@@ -784,26 +784,21 @@ class PluginManager:
         """Stop all running plugins."""
         with self._plugins_lock:
             plugin_ids = list(self._plugins.keys())
-        if parallel and len(plugin_ids) > 1:
-            with ThreadPoolExecutor(
-                max_workers=len(plugin_ids),
-                thread_name_prefix="plugin-stop",
-            ) as executor:
-                futures = [
-                    executor.submit(self.stop_plugin, plugin_id)
-                    for plugin_id in plugin_ids
-                ]
-                for future in futures:
-                    future.result()
-            return
-        for plugin_id in plugin_ids:
-            self.stop_plugin(plugin_id)
+        self._run_batch(
+            plugin_ids,
+            lambda pid: pid,
+            self.stop_plugin,
+            parallel=parallel,
+            thread_name_prefix="plugin-stop",
+        )
 
     def unload_all_plugins(self, parallel: bool = True) -> None:
         """Shut down the plugin manager and all plugins."""
         self.disable_monitoring()
         self.stop_all_plugins(parallel=parallel)
-        self._drain_auto_gpu_event_pools()
+        self._gpu_sync.drain_and_clear(
+            timeout=min(self.timeout_request, 5.0), log=self.logger
+        )
         release_device_ipc()
         with self._plugins_lock:
             plugin_ids = list(self._plugins.keys())
@@ -814,20 +809,13 @@ class PluginManager:
             ]
         for exit_event in exit_events:
             exit_event.set()
-        if parallel and len(plugin_ids) > 1:
-            with ThreadPoolExecutor(
-                max_workers=len(plugin_ids),
-                thread_name_prefix="plugin-unload",
-            ) as executor:
-                futures = [
-                    executor.submit(self.unload_plugin, plugin_id)
-                    for plugin_id in plugin_ids
-                ]
-                for future in futures:
-                    future.result()
-        else:
-            for plugin_id in plugin_ids:
-                self.unload_plugin(plugin_id)
+        self._run_batch(
+            plugin_ids,
+            lambda pid: pid,
+            self.unload_plugin,
+            parallel=parallel,
+            thread_name_prefix="plugin-unload",
+        )
         self.shutdown_env_dispatcher()
         if getattr(self, "_logging", None) is not None:
             self._logging.close()
@@ -967,10 +955,7 @@ class PluginManager:
         """Enable optional, read-only pipeline monitoring."""
         from parallelazy.plugin_monitor import MonitoringAdapter, PipelineMonitor
 
-        if isinstance(sample_interval, bool) or not isinstance(sample_interval, (int, float)):
-            raise TypeError("sample_interval must be a number")
-        if sample_interval <= 0:
-            raise ValueError("sample_interval must be greater than zero")
+        _validate_positive_number("sample_interval", sample_interval)
         if report_hotkey is not None and not isinstance(report_hotkey, (bool, str)):
             raise TypeError("report_hotkey must be a bool, a one-character string, or None")
 
@@ -1155,28 +1140,6 @@ class PluginManager:
     # Service Management (Optional, for future extension)
     # ========================================================================
 
-    def _get_auto_gpu_event_pool(
-        self, device_type: str, device: Any = None
-    ) -> KeyedIpcEventPool:
-        pool_key = (device_type, getattr(device, "index", device))
-        with self._auto_gpu_event_lock:
-            pool = self._auto_gpu_event_pools.get(pool_key)
-            if pool is None:
-                backend = get_device_ipc_backend(device_type)
-
-                def _make_pool() -> Any:
-                    return backend.create_event_pool(
-                        size=8, stale_after_s=30.0, device=device
-                    )
-
-                pool = KeyedIpcEventPool(
-                    size=8,
-                    stale_after_s=30.0,
-                    pool_factory=_make_pool,
-                )
-                self._auto_gpu_event_pools[pool_key] = pool
-            return pool
-
     def drain_gpu_sync(
         self,
         timeout: float = 30.0,
@@ -1184,46 +1147,7 @@ class PluginManager:
         synchronize: bool = False,
     ) -> bool:
         """Wait for all manager-side transparent GPU topic-sync pools to drain."""
-        pools = getattr(self, "_auto_gpu_event_pools", None)
-        if not pools:
-            return True
-        with self._auto_gpu_event_lock:
-            pool_items = list(pools.items())
-        deadline = time.monotonic() + max(0.0, timeout)
-        all_drained = True
-        synced_types: set[str] = set()
-        for (dev_type, _dev_idx), pool in pool_items:
-            remaining = max(0.0, deadline - time.monotonic())
-            if not pool.drain(timeout=remaining, synchronize=False):
-                all_drained = False
-            if synchronize and dev_type not in synced_types:
-                synced_types.add(dev_type)
-                get_device_ipc_backend(dev_type).synchronize()
-        return all_drained
-
-    def _drop_auto_gpu_subscriber(
-        self, plugin_id: str, *, topic: str | None = None
-    ) -> None:
-        if not self._auto_gpu_event_pools:
-            return
-        with self._auto_gpu_event_lock:
-            for pool in self._auto_gpu_event_pools.values():
-                if topic is not None:
-                    pool.drop_key(f"{topic}\0{plugin_id}")
-                else:
-                    pool.drop_keys_with_suffix(f"\0{plugin_id}")
-
-    def _drain_auto_gpu_event_pools(self) -> None:
-        pools = getattr(self, "_auto_gpu_event_pools", None)
-        if not pools:
-            return
-        drain_timeout = min(getattr(self, "timeout_request", 5.0), 5.0)
-        try:
-            self.drain_gpu_sync(timeout=drain_timeout, synchronize=False)
-        except Exception as e:
-            self.logger.debug("Error draining auto GPU event pool: %s", e)
-        with self._auto_gpu_event_lock:
-            pools.clear()
+        return self._gpu_sync.drain(timeout=timeout, synchronize=synchronize)
 
     def topic_publish(
         self,
@@ -1257,17 +1181,17 @@ class PluginManager:
         data, has_tensor = sanitize_for_ipc_with_info(data, probe_cuda_ipc=False)
 
         effective_sync = self.auto_sync_gpu if sync_gpu is None else sync_gpu
-        wrap_for_subscriber = None
-        if effective_sync and has_tensor:
-            wrap_for_subscriber = _prepare_gpu_sync_wrapper(
+        wrap_for_subscriber = (
+            self._gpu_sync.prepare_wrapper(
                 topic,
                 data,
                 has_tensor=has_tensor,
                 stream=stream,
                 sync_key=sync_key,
-                get_event_pool=self._get_auto_gpu_event_pool,
-                pool_lock=self._auto_gpu_event_lock,
             )
+            if effective_sync and has_tensor
+            else None
+        )
 
         delivered, dead_ids = _deliver_to_subscribers(
             topic,
@@ -1280,16 +1204,10 @@ class PluginManager:
 
         if dead_ids:
             with self._plugins_lock:
-                topic_subs = self._topic_subscribers.get(topic)
-                if topic_subs is not None:
-                    for sub_id in dead_ids:
-                        removed = topic_subs.pop(sub_id, None)
-                        if removed is not None:
-                            removed.close()
-                    if not topic_subs:
-                        del self._topic_subscribers[topic]
+                for sub_id in dead_ids:
+                    self._remove_topic_subscriber_locked(topic, sub_id)
             for sub_id in dead_ids:
-                self._drop_auto_gpu_subscriber(sub_id)
+                self._gpu_sync.drop_subscriber(sub_id)
 
         return delivered
 
@@ -1490,13 +1408,7 @@ class PluginManager:
 
         if not remote_result:
             with self._plugins_lock:
-                subscribers = self._topic_subscribers.get(topic)
-                if subscribers is not None:
-                    removed = subscribers.pop(plugin_sub, None)
-                    if removed is not None:
-                        removed.close()
-                    if not subscribers:
-                        del self._topic_subscribers[topic]
+                self._remove_topic_subscriber_locked(topic, plugin_sub)
             return False
 
         return True
@@ -1517,13 +1429,7 @@ class PluginManager:
             if src_id not in self._plugins:
                 return False
 
-            subscribers = self._topic_subscribers.get(topic)
-            if subscribers is not None:
-                removed = subscribers.pop(src_id, None)
-                if removed is not None:
-                    removed.close()
-                if not subscribers:
-                    del self._topic_subscribers[topic]
+            self._remove_topic_subscriber_locked(topic, src_id)
 
             still_subscribed = any(
                 src_id in topic_subs for topic_subs in self._topic_subscribers.values()
@@ -1532,7 +1438,7 @@ class PluginManager:
             if dst_id is not None and dst_id in self._plugins:
                 forward_rpc = self._plugins[dst_id].rpc
 
-        self._drop_auto_gpu_subscriber(
+        self._gpu_sync.drop_subscriber(
             src_id, topic=topic if still_subscribed else None
         )
 

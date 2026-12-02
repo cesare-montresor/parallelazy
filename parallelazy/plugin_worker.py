@@ -40,6 +40,7 @@ from parallelazy.plugin_data import (
     RequestTopicList,
     RequestTopicSubscribe,
     RequestTopicUnsubscribe,
+    Response,
     Subscriber,
     Subscription,
     _EnvMissing,
@@ -54,11 +55,9 @@ from parallelazy.plugin_logging import (
 )
 from parallelazy.plugin_rpc import PluginRPC
 from parallelazy.plugin_transport import (
-    KeyedIpcEventPool,
+    _AutoGpuSyncManager,
     _deliver_to_subscribers,
     _GpuSyncEnvelope,
-    _prepare_gpu_sync_wrapper,
-    get_device_ipc_backend,
     release_device_ipc,
     sanitize_for_ipc_with_info,
 )
@@ -203,8 +202,7 @@ class PluginWorker:
         self.log_dir = runtime_settings.log_dir
         self.timeout_request = getattr(runtime_settings, "timeout_request", 5.0)
         self._auto_sync_gpu = bool(getattr(runtime_settings, "auto_sync_gpu", False))
-        self._auto_gpu_event_pools: dict[tuple[str, Any], KeyedIpcEventPool] = {}
-        self._auto_gpu_event_lock = threading.Lock()
+        self._gpu_sync = _AutoGpuSyncManager()
         self._is_running = False
         self._initialized: Event = initialized
         self._stopped: Event | None = stopped
@@ -394,7 +392,12 @@ class PluginWorker:
             logger.error(f"Failed to stop plugin: {e}", exc_info=True)
             self._record_error(e, source="on_stop")
 
-        self._drain_auto_gpu_event_pools()
+        gpu_sync = getattr(self, "_gpu_sync", None)
+        if gpu_sync is not None:
+            gpu_sync.drain_and_clear(
+                timeout=min(getattr(self, "timeout_request", 5.0), 5.0),
+                log=logger,
+            )
         release_device_ipc()
 
         with self._lifecycle:
@@ -566,21 +569,30 @@ class PluginWorker:
     # ========================================================================
     # Commands to send
     # ========================================================================
-    
-    """Commands that plugin can send to manager or other plugins.
-        + PLUGIN_LOAD = "plugin_load"
-        + PLUGIN_START = "plugin_start"
-        + PLUGIN_STOP = "plugin_stop"
-        + PLUGIN_UNLOAD = "plugin_unload"
-        + PLUGIN_STATUS = "plugin_status"
-        - PLUGIN_STATUS_ALL = "plugin_status_all"
-        + PLUGIN_ERRORS = "plugin_errors"
-        > PLUGIN_CALL = "plugin_call"
-    """
+
     def _resolve_timeout(self, timeout: float | None) -> float | None:
         if timeout is not None:
             return timeout
         return getattr(self, "timeout_request", 5.0)
+
+    def _wait_response(
+        self,
+        pending: PendingRequest,
+        action: str,
+        timeout: float | None = None,
+    ) -> Response | None:
+        effective_timeout = self._resolve_timeout(timeout)
+        response = pending.wait(timeout=effective_timeout)
+        if response is None:
+            msg = f"Timed out {action} after {effective_timeout}s"
+            logger.error(msg)
+            self.error_log.append(msg)
+            return None
+        if response.error:
+            logger.error("Error %s: %s", action, response.error)
+            self.error_log.append(str(response.error))
+            return None
+        return response
 
     def _await_rpc(
         self,
@@ -589,18 +601,8 @@ class PluginWorker:
         default: Any = None,
         timeout: float | None = None,
     ) -> Any:
-        effective_timeout = self._resolve_timeout(timeout)
-        response = pending.wait(timeout=effective_timeout)
-        if response is None:
-            msg = f"Timed out {action} after {effective_timeout}s"
-            logger.error(msg)
-            self.error_log.append(msg)
-            return default
-        if response.error:
-            logger.error("Error %s: %s", action, response.error)
-            self.error_log.append(str(response.error))
-            return default
-        return response.result
+        response = self._wait_response(pending, action, timeout=timeout)
+        return default if response is None else response.result
 
     def plugin_call(
         self,
@@ -911,37 +913,28 @@ class PluginWorker:
         with env_lock:
             self._env_initializing[var_name] = []
 
-        effective_timeout = self._resolve_timeout(timeout)
-        pending: PendingRequest = self.rpc.env_subscribe(var_name)
-        response = pending.wait(timeout=effective_timeout)
+        response = self._wait_response(
+            self.rpc.env_subscribe(var_name),
+            f"subscribing to env variable '{var_name}'",
+            timeout=timeout,
+        )
         if response is None:
             with env_lock:
                 self._env_initializing.pop(var_name, None)
-            msg = f"Timed out subscribing to env variable '{var_name}' after {effective_timeout}s"
-            logger.error(msg)
-            self.error_log.append(msg)
-            return False
-        if response.error:
-            with env_lock:
-                self._env_initializing.pop(var_name, None)
-            logger.error(f"Error subscribing to env variable '{var_name}': {response.error}")
-            self.error_log.append(str(response.error))
             return False
 
-        initial = self.rpc.env_get(var_name).wait(timeout=effective_timeout)
-        if initial is None or initial.error:
+        initial = self._wait_response(
+            self.rpc.env_get(var_name),
+            f"fetching initial value for env variable '{var_name}'",
+            timeout=timeout,
+        )
+        if initial is None:
             with env_lock:
                 self._env_initializing.pop(var_name, None)
             try:
                 self.rpc.env_unsubscribe(var_name)
             except Exception:
                 pass
-            if initial is None:
-                msg = f"Timed out fetching initial value for env variable '{var_name}' after {effective_timeout}s"
-            else:
-                msg = f"Error fetching initial value for env variable '{var_name}': {initial.error}"
-            logger.error(msg)
-            self.error_log.append(msg)
             return False
 
         initial_value = None if isinstance(initial.result, _EnvMissing) else initial.result
@@ -995,32 +988,21 @@ class PluginWorker:
         pending: PendingRequest = self.rpc.env_unsubscribe(var_name)
         if not wait:
             return pending
-        effective_timeout = self._resolve_timeout(timeout)
-        response = pending.wait(timeout=effective_timeout)
-        if response is None:
-            msg = f"Timed out unsubscribing from env variable '{var_name}' after {effective_timeout}s"
-            logger.error(msg)
-            self.error_log.append(msg)
+        if (
+            self._wait_response(
+                pending,
+                f"unsubscribing from env variable '{var_name}'",
+                timeout=timeout,
+            )
+            is None
+        ):
             return False
-        if response.error:
-            logger.error(f"Error unsubscribing from env variable '{var_name}': {response.error}")
-            self.error_log.append(str(response.error))
-            return False
-        
+
         with self._get_env_lock():
             self.env_subscriptions.pop(var_name, None)
             if hasattr(self, "_env_initializing"):
                 self._env_initializing.pop(var_name, None)
         return True
-    
-
-    """
-    Commands that plugin can send to manager or other plugins.
-        * TOPIC_SUBSCRIBE = "topic_subscribe"
-        * TOPIC_UNSUBSCRIBE = "topic_unsubscribe"
-        * TOPIC_ANNOUNCE = "topic_announce"
-        * TOPIC_LIST = "topic_list"
-    """
 
     def topic_subscribe(
         self,
@@ -1036,18 +1018,13 @@ class PluginWorker:
 
         pending: PendingRequest = self.rpc.topic_subscribe(subscriber)
         subscription.queue.close_sender()
-        effective_timeout = self._resolve_timeout(timeout)
-        response = pending.wait(timeout=effective_timeout)
+        response = self._wait_response(
+            pending,
+            f"subscribing to topic '{topic}'",
+            timeout=timeout,
+        )
         if response is None:
             subscription.close()
-            msg = f"Timed out subscribing to topic '{topic}' after {effective_timeout}s"
-            logger.error(msg)
-            self.error_log.append(msg)
-            return False
-        if response.error:
-            subscription.close()
-            logger.error(f"Error subscribing to topic '{topic}': {response.error}")
-            self.error_log.append(str(response.error))
             return False
         if response.result:
             subscription.thread = threading.Thread(target=self._topic_listener, args=(topic,), daemon=True)
@@ -1082,17 +1059,12 @@ class PluginWorker:
         
         subscriber = Subscriber(self.plugin_id, topic, QueueDescriptor())
 
-        pending: PendingRequest = self.rpc.topic_unsubscribe(subscriber)
-        effective_timeout = self._resolve_timeout(timeout)
-        response = pending.wait(timeout=effective_timeout)
+        response = self._wait_response(
+            self.rpc.topic_unsubscribe(subscriber),
+            f"unsubscribing from topic '{topic}'",
+            timeout=timeout,
+        )
         if response is None:
-            msg = f"Timed out unsubscribing from topic '{topic}' after {effective_timeout}s"
-            logger.error(msg)
-            self.error_log.append(msg)
-            return False
-        if response.error:
-            logger.error(f"Error unsubscribing from topic '{topic}': {response.error}")
-            self.error_log.append(str(response.error))
             return False
         
         if response.result:
@@ -1174,16 +1146,12 @@ class PluginWorker:
                 if topic in self.topic_published:
                     return True
 
-            effective_timeout = self._resolve_timeout(timeout)
-            response = self.rpc.topic_announce(topic).wait(timeout=effective_timeout)
+            response = self._wait_response(
+                self.rpc.topic_announce(topic),
+                f"announcing topic '{topic}'",
+                timeout=timeout,
+            )
             if response is None:
-                msg = f"Timed out announcing topic '{topic}' after {effective_timeout}s"
-                logger.error(msg)
-                self.error_log.append(msg)
-                return False
-            if response.error:
-                logger.error(f"Error registering topic '{topic}': {response.error}")
-                self.error_log.append(str(response.error))
                 return False
 
             manager_subscribers: dict[str, Subscriber] = response.result or {}
@@ -1205,35 +1173,12 @@ class PluginWorker:
 
             return True
 
-    def _get_auto_gpu_event_pool(
-        self, device_type: str, device: Any = None
-    ) -> KeyedIpcEventPool:
-        lock = getattr(self, "_auto_gpu_event_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._auto_gpu_event_lock = lock
-        pool_key = (device_type, getattr(device, "index", device))
-        with lock:
-            pools = getattr(self, "_auto_gpu_event_pools", None)
-            if pools is None:
-                pools = {}
-                self._auto_gpu_event_pools = pools
-            pool = pools.get(pool_key)
-            if pool is None:
-                backend = get_device_ipc_backend(device_type)
-
-                def _make_pool() -> Any:
-                    return backend.create_event_pool(
-                        size=8, stale_after_s=30.0, device=device
-                    )
-
-                pool = KeyedIpcEventPool(
-                    size=8,
-                    stale_after_s=30.0,
-                    pool_factory=_make_pool,
-                )
-                pools[pool_key] = pool
-            return pool
+    def _get_gpu_sync(self) -> _AutoGpuSyncManager:
+        gpu_sync = getattr(self, "_gpu_sync", None)
+        if gpu_sync is None:
+            gpu_sync = _AutoGpuSyncManager()
+            self._gpu_sync = gpu_sync
+        return gpu_sync
 
     def drain_gpu_sync(
         self,
@@ -1242,63 +1187,10 @@ class PluginWorker:
         synchronize: bool = False,
     ) -> bool:
         """Wait for all transparent GPU topic-sync pools to drain within ``timeout``."""
-        pools = getattr(self, "_auto_gpu_event_pools", None)
-        if not pools:
+        gpu_sync = getattr(self, "_gpu_sync", None)
+        if gpu_sync is None:
             return True
-        lock = getattr(self, "_auto_gpu_event_lock", None)
-        if lock is not None:
-            with lock:
-                pool_items = list(pools.items())
-        else:
-            pool_items = list(pools.items())
-        deadline = time.monotonic() + max(0.0, timeout)
-        all_drained = True
-        synced_types: set[str] = set()
-        for (dev_type, _dev_idx), pool in pool_items:
-            remaining = max(0.0, deadline - time.monotonic())
-            if not pool.drain(timeout=remaining, synchronize=False):
-                all_drained = False
-            if synchronize and dev_type not in synced_types:
-                synced_types.add(dev_type)
-                get_device_ipc_backend(dev_type).synchronize()
-        return all_drained
-
-    def _drop_auto_gpu_subscriber(
-        self, plugin_id: str, *, topic: str | None = None
-    ) -> None:
-        pools = getattr(self, "_auto_gpu_event_pools", None)
-        if not pools:
-            return
-        pool_lock = getattr(self, "_auto_gpu_event_lock", None)
-
-        def _drop() -> None:
-            for pool in pools.values():
-                if topic is not None:
-                    pool.drop_key(f"{topic}\0{plugin_id}")
-                else:
-                    pool.drop_keys_with_suffix(f"\0{plugin_id}")
-
-        if pool_lock is not None:
-            with pool_lock:
-                _drop()
-        else:
-            _drop()
-
-    def _drain_auto_gpu_event_pools(self) -> None:
-        pools = getattr(self, "_auto_gpu_event_pools", None)
-        if not pools:
-            return
-        drain_timeout = min(getattr(self, "timeout_request", 5.0), 5.0)
-        try:
-            self.drain_gpu_sync(timeout=drain_timeout, synchronize=False)
-        except Exception as e:
-            logger.debug("Error draining auto GPU event pool: %s", e)
-        lock = getattr(self, "_auto_gpu_event_lock", None)
-        if lock is not None:
-            with lock:
-                pools.clear()
-        else:
-            pools.clear()
+        return gpu_sync.drain(timeout=timeout, synchronize=synchronize)
 
     def topic_publish(
         self,
@@ -1328,17 +1220,17 @@ class PluginWorker:
         effective_sync = (
             getattr(self, "_auto_sync_gpu", False) if sync_gpu is None else sync_gpu
         )
-        wrap_for_subscriber = None
-        if effective_sync and has_tensor:
-            wrap_for_subscriber = _prepare_gpu_sync_wrapper(
+        wrap_for_subscriber = (
+            self._get_gpu_sync().prepare_wrapper(
                 topic,
                 data,
                 has_tensor=has_tensor,
                 stream=stream,
                 sync_key=sync_key,
-                get_event_pool=self._get_auto_gpu_event_pool,
-                pool_lock=getattr(self, "_auto_gpu_event_lock", None),
             )
+            if effective_sync and has_tensor
+            else None
+        )
 
         delivered, dead_ids = _deliver_to_subscribers(
             topic,
@@ -1359,8 +1251,10 @@ class PluginWorker:
                             removed.close()
                     if snapshots is not None:
                         snapshots[topic] = tuple(topic_subs.items())
-            for sub_id in dead_ids:
-                self._drop_auto_gpu_subscriber(sub_id)
+            gpu_sync = getattr(self, "_gpu_sync", None)
+            if gpu_sync is not None:
+                for sub_id in dead_ids:
+                    gpu_sync.drop_subscriber(sub_id)
 
         return delivered
     
@@ -1606,9 +1500,11 @@ class PluginWorker:
         except Exception as e:
             logger.info(f"Error closing queue for topic '{topic}': {e}", exc_info=True)
 
-        self._drop_auto_gpu_subscriber(
-            plugin_id, topic=topic if still_subscribed else None
-        )
+        gpu_sync = getattr(self, "_gpu_sync", None)
+        if gpu_sync is not None:
+            gpu_sync.drop_subscriber(
+                plugin_id, topic=topic if still_subscribed else None
+            )
 
         return True
     

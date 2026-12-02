@@ -688,6 +688,95 @@ def _prepare_gpu_sync_wrapper(
     return _GpuSyncWrapper(pool, base_key, tuple(gpu_tensors), stream, pool_lock)
 
 
+class _AutoGpuSyncManager:
+    """Shared per-device GPU topic-sync pool manager used by PluginManager and PluginWorker."""
+
+    def __init__(self, *, size: int = 8, stale_after_s: float = 30.0) -> None:
+        self._size = size
+        self._stale_after_s = stale_after_s
+        self._pools: dict[tuple[str, Any], KeyedIpcEventPool] = {}
+        self._lock = threading.Lock()
+
+    def get_pool(self, device_type: str, device: Any = None) -> KeyedIpcEventPool:
+        pool_key = (device_type, getattr(device, "index", device))
+        with self._lock:
+            pool = self._pools.get(pool_key)
+            if pool is None:
+                backend = get_device_ipc_backend(device_type)
+
+                def _make_pool() -> Any:
+                    return backend.create_event_pool(
+                        size=self._size,
+                        stale_after_s=self._stale_after_s,
+                        device=device,
+                    )
+
+                pool = KeyedIpcEventPool(
+                    size=self._size,
+                    stale_after_s=self._stale_after_s,
+                    pool_factory=_make_pool,
+                )
+                self._pools[pool_key] = pool
+            return pool
+
+    def prepare_wrapper(
+        self,
+        topic: str,
+        data: Any,
+        *,
+        has_tensor: bool,
+        stream: Any = None,
+        sync_key: str | None = None,
+    ) -> _GpuSyncWrapper | None:
+        return _prepare_gpu_sync_wrapper(
+            topic,
+            data,
+            has_tensor=has_tensor,
+            stream=stream,
+            sync_key=sync_key,
+            get_event_pool=self.get_pool,
+            pool_lock=self._lock,
+        )
+
+    def drain(self, timeout: float = 30.0, *, synchronize: bool = False) -> bool:
+        with self._lock:
+            if not self._pools:
+                return True
+            pool_items = list(self._pools.items())
+        deadline = time.monotonic() + max(0.0, timeout)
+        all_drained = True
+        synced_types: set[str] = set()
+        for (dev_type, _dev_idx), pool in pool_items:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not pool.drain(timeout=remaining, synchronize=False):
+                all_drained = False
+            if synchronize and dev_type not in synced_types:
+                synced_types.add(dev_type)
+                get_device_ipc_backend(dev_type).synchronize()
+        return all_drained
+
+    def drop_subscriber(self, plugin_id: str, *, topic: str | None = None) -> None:
+        with self._lock:
+            if not self._pools:
+                return
+            for pool in self._pools.values():
+                if topic is not None:
+                    pool.drop_key(f"{topic}\0{plugin_id}")
+                else:
+                    pool.drop_keys_with_suffix(f"\0{plugin_id}")
+
+    def drain_and_clear(self, timeout: float = 5.0, log: logging.Logger | None = None) -> None:
+        with self._lock:
+            if not self._pools:
+                return
+        try:
+            self.drain(timeout=timeout, synchronize=False)
+        except Exception as e:
+            (log or logger).debug("Error draining auto GPU event pool: %s", e)
+        with self._lock:
+            self._pools.clear()
+
+
 # =====================================================================
 # IPC event pool for cross-process CUDA synchronization.
 # =====================================================================

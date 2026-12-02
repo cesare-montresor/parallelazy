@@ -326,6 +326,31 @@ class Plugin:
         """Unsubscribe from changes in an environment variable."""
         return self._worker.env_unsubscribe(name)
 
+    def _poll_until(
+        self,
+        probe: Callable[[], tuple[bool, Any]],
+        *,
+        timeout: float | None,
+        poll_interval: float,
+        default: Any,
+    ) -> Any:
+        if poll_interval <= 0:
+            raise ValueError(f"poll_interval must be > 0, got {poll_interval}")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            matched, value = probe()
+            if matched:
+                return value
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return default
+                wait_s = min(poll_interval, remaining)
+            else:
+                wait_s = poll_interval
+            if self.wait_for_stop(wait_s):
+                return default
+
     def wait_for_env(
         self,
         name: str,
@@ -354,26 +379,20 @@ class Plugin:
         Returns:
             The matching environment value, or ``default`` on stop/timeout.
         """
-        if poll_interval <= 0:
-            raise ValueError(f"poll_interval must be > 0, got {poll_interval}")
         check = bool if predicate is None else predicate
-        deadline = None if timeout is None else time.monotonic() + timeout
 
-        while True:
+        def _probe() -> tuple[bool, Any]:
             value = self.env_get(name, default=_ENV_UNSET)
             if value is not _ENV_UNSET and check(value):
-                return value
+                return True, value
+            return False, None
 
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return default
-                wait_s = min(poll_interval, remaining)
-            else:
-                wait_s = poll_interval
-
-            if self.wait_for_stop(wait_s):
-                return default
+        return self._poll_until(
+            _probe,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            default=default,
+        )
 
     def wait_for_env_all(
         self,
@@ -399,37 +418,30 @@ class Plugin:
             A ``dict`` mapping each key in ``names`` to its matched value, or
             ``None`` if stop is requested or ``timeout`` expires.
         """
-        if poll_interval <= 0:
-            raise ValueError(f"poll_interval must be > 0, got {poll_interval}")
         key_list = list(names)
         if not key_list:
+            if poll_interval <= 0:
+                raise ValueError(f"poll_interval must be > 0, got {poll_interval}")
             return {}
         check = bool if predicate is None else predicate
-        deadline = None if timeout is None else time.monotonic() + timeout
 
-        while True:
+        def _probe() -> tuple[bool, Any]:
             env = self.env_get()
-            if isinstance(env, dict):
-                matched: dict[str, Any] = {}
-                all_ready = True
-                for key in key_list:
-                    if key not in env or not check(env[key]):
-                        all_ready = False
-                        break
-                    matched[key] = env[key]
-                if all_ready:
-                    return matched
+            if not isinstance(env, dict):
+                return False, None
+            matched: dict[str, Any] = {}
+            for key in key_list:
+                if key not in env or not check(env[key]):
+                    return False, None
+                matched[key] = env[key]
+            return True, matched
 
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return None
-                wait_s = min(poll_interval, remaining)
-            else:
-                wait_s = poll_interval
-
-            if self.wait_for_stop(wait_s):
-                return None
+        return self._poll_until(
+            _probe,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            default=None,
+        )
     
     def plugin_call(self, plugin_id: str, method_name: str, *args, **kwargs) -> Any:
         """Call a method provided by the manager or another plugin."""

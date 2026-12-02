@@ -1,6 +1,7 @@
 """Read-only pipeline monitoring for PluginManager."""
 
 import logging
+import math
 import os
 import struct
 import sys
@@ -133,8 +134,8 @@ class PipelineMonitor:
     ) -> None:
         if isinstance(sample_interval, bool) or not isinstance(sample_interval, (int, float)):
             raise TypeError("sample_interval must be a number")
-        if sample_interval <= 0:
-            raise ValueError("sample_interval must be greater than zero")
+        if not math.isfinite(sample_interval) or sample_interval <= 0:
+            raise ValueError("sample_interval must be finite and greater than zero")
 
         self.adapter = adapter
         self.sample_interval = float(sample_interval)
