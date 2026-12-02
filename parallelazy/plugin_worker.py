@@ -215,6 +215,7 @@ class PluginWorker:
         self.topic_published: set[str] = set()
         self.topic_subscriptions: dict[str, Subscription] = {}
         self.topic_subscribers: dict[str, dict[str, Subscriber]] = {}
+        self._topic_subscriber_snapshots: dict[str, tuple[tuple[str, Subscriber], ...]] = {}
         self._topic_subscribers_lock = threading.RLock()
         self._topic_announce_locks: dict[str, threading.Lock] = {}
         # Env subscriptions: var_name -> callback
@@ -344,9 +345,14 @@ class PluginWorker:
             self._lifecycle.wait_for(lambda: not self._start_in_progress)
 
         self.rpc.wait_for_commands(exclude=(CommandType.PLUGIN_STOP,))
-        self._wake_topic_listeners()
+        woken_subscriptions = self._wake_topic_listeners()
         with self._lifecycle:
             self._lifecycle.wait_for(lambda: self._active_callbacks == 0)
+        current_thread = threading.current_thread()
+        for subscription in woken_subscriptions:
+            thread = getattr(subscription, "thread", None)
+            if thread is not None and thread.is_alive() and thread is not current_thread:
+                thread.join(timeout=0.5)
 
         try:
             if self.plugin is not None:
@@ -384,7 +390,7 @@ class PluginWorker:
             self._env_subscriptions_lock = lock
         return lock
 
-    def _wake_topic_listeners(self) -> None:
+    def _wake_topic_listeners(self) -> list[Subscription]:
         with self._get_topic_lock():
             items = list(self.topic_subscriptions.items())
         for topic, subscription in items:
@@ -395,6 +401,7 @@ class PluginWorker:
                     subscription.queue.put(_TOPIC_SHUTDOWN_SENTINEL)
             except Exception as e:
                 logger.error(f"Error waking topic listener for '{topic}': {e}")
+        return [subscription for _topic, subscription in items]
 
     def start(self) -> bool:
         """Start the plugin once; the worker's main thread invokes plugin.main()."""
@@ -450,6 +457,8 @@ class PluginWorker:
             subscriber_groups = list(getattr(self, "topic_subscribers", {}).values())
             if hasattr(self, "topic_subscribers"):
                 self.topic_subscribers.clear()
+            if hasattr(self, "_topic_subscriber_snapshots"):
+                self._topic_subscriber_snapshots.clear()
 
         current_thread = threading.current_thread()
         for subscription in subscriptions:
@@ -1182,19 +1191,28 @@ class PluginWorker:
                         topic_subscribers[sub.plugin_id] = sub
                     else:
                         sub.close()
+                snapshots = getattr(self, "_topic_subscriber_snapshots", None)
+                if snapshots is not None:
+                    snapshots[topic] = tuple(topic_subscribers.items())
 
             return True
 
     def topic_publish(self, topic: str, data: Any) -> int:
-        data, has_tensor = sanitize_for_ipc_with_info(data)
+        if topic not in self.topic_published:
+            if not self.topic_announce(topic):
+                return 0
 
-        if not self.topic_announce(topic):
-            return 0
-        
-        with self._topic_subscribers_lock:
-            subscribers = list(self.topic_subscribers.get(topic, {}).items())
+        snapshots = getattr(self, "_topic_subscriber_snapshots", None)
+        subscribers = snapshots.get(topic) if snapshots is not None else None
+        if subscribers is None:
+            with self._topic_subscribers_lock:
+                subscribers = tuple(self.topic_subscribers.get(topic, {}).items())
+                if snapshots is not None:
+                    snapshots[topic] = subscribers
         if not subscribers:
             return 0
+
+        data, has_tensor = sanitize_for_ipc_with_info(data, probe_cuda_ipc=False)
 
         delivered, dead_ids = _deliver_to_subscribers(
             topic, data, subscribers, logger, has_tensor=has_tensor
@@ -1208,6 +1226,8 @@ class PluginWorker:
                         removed = topic_subs.pop(sub_id, None)
                         if removed is not None:
                             removed.close()
+                    if snapshots is not None:
+                        snapshots[topic] = tuple(topic_subs.items())
 
         return delivered
     
@@ -1306,7 +1326,8 @@ class PluginWorker:
         finally:
             with self._lifecycle:
                 self._active_callbacks -= 1
-                self._lifecycle.notify_all()
+                if self._active_callbacks == 0 and self._stop_requested.is_set():
+                    self._lifecycle.notify_all()
 
 
     # ========================================================================
@@ -1340,16 +1361,14 @@ class PluginWorker:
                     logger.info("Worker stopping, exiting topic listener for '%s'", topic)
                     break
 
-                # check is subscription still active (in case unsubscribed while waiting for data)
-                with getattr(self, "_topic_subscribers_lock", threading.RLock()):
-                    cur = self.topic_subscriptions.get(topic, None)
-                if cur is None or cur != registered:
+                # Lock-free check: subscription still registered
+                if self.topic_subscriptions.get(topic) is not registered:
                     logger.info(f"Subscription for topic '{topic}' no longer registered, stopping listener thread")
                     break
 
-                # pull data from subscription queue (fast path if already buffered, else reusable selector)
+                # pull data from subscription queue using reusable selector
                 try:
-                    if selector is not None and recv_conn is not None and not recv_conn.poll(0):
+                    if selector is not None:
                         events = selector.select()
                         if any(key.data == "stop" for key, _ in events):
                             logger.info("Received shutdown signal for topic '%s'", topic)
@@ -1391,6 +1410,7 @@ class PluginWorker:
                     self._record_error(e, source=f"topic:{topic}")
                     continue
         finally:
+            data = None
             if selector is not None:
                 selector.close()
     
@@ -1408,6 +1428,9 @@ class PluginWorker:
                 self.topic_subscribers[topic] = {}
             previous = self.topic_subscribers[topic].get(plugin_id)
             self.topic_subscribers[topic][plugin_id] = sub
+            snapshots = getattr(self, "_topic_subscriber_snapshots", None)
+            if snapshots is not None:
+                snapshots[topic] = tuple(self.topic_subscribers[topic].items())
         if previous is not None and previous is not sub:
             previous.close()
 
@@ -1429,6 +1452,9 @@ class PluginWorker:
             if plugin_id not in self.topic_subscribers[topic]:
                 return True
             sub = self.topic_subscribers[topic].pop(plugin_id)
+            snapshots = getattr(self, "_topic_subscriber_snapshots", None)
+            if snapshots is not None:
+                snapshots[topic] = tuple(self.topic_subscribers[topic].items())
         
         try:
             sub.close()

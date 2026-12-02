@@ -1,13 +1,19 @@
+import atexit
 import copy
 import dataclasses
 import gc
+import itertools
 import logging
+import os
+import threading
 import time
+import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
-from typing import Any
+from multiprocessing.shared_memory import SharedMemory
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -56,9 +62,14 @@ def _is_ipc_received(t: torch.Tensor) -> bool:
         raise
 
 
-def _module_needs_clone(module: nn.Module) -> bool:
+def _module_needs_clone(module: nn.Module, *, probe_cuda_ipc: bool = True) -> bool:
+    if probe_cuda_ipc:
+        return any(
+            _is_ipc_received(t)
+            for t in (*module.parameters(recurse=True), *module.buffers(recurse=True))
+        )
     return any(
-        _is_ipc_received(t)
+        getattr(t, "_from_graph_pool", False)
         for t in (*module.parameters(recurse=True), *module.buffers(recurse=True))
     )
 
@@ -100,17 +111,31 @@ def _deepcopy_without_hooks(module: nn.Module) -> nn.Module:
                 setattr(m, name, val)
 
 
-def _sanitize_recursive(obj: Any, memo: dict[int, Any], has_tensor: list[bool]) -> Any:
-    if obj is None or isinstance(obj, (bool, int, float, str, bytes, bytearray)):
+def _sanitize_recursive(
+    obj: Any,
+    memo: dict[int, Any],
+    has_tensor: list[bool],
+    probe_cuda_ipc: bool = True,
+) -> Any:
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes, bytearray, IpcEventCuda)):
         return obj
 
     if isinstance(obj, torch.Tensor):
         has_tensor[0] = True
-        return obj.clone() if _is_ipc_received(obj) else obj
+        needs_clone = (
+            _is_ipc_received(obj)
+            if probe_cuda_ipc
+            else getattr(obj, "_from_graph_pool", False)
+        )
+        return obj.clone() if needs_clone else obj
 
     if isinstance(obj, nn.Module):
         has_tensor[0] = True
-        return _deepcopy_without_hooks(obj) if _module_needs_clone(obj) else obj
+        return (
+            _deepcopy_without_hooks(obj)
+            if _module_needs_clone(obj, probe_cuda_ipc=probe_cuda_ipc)
+            else obj
+        )
 
     obj_id = id(obj)
     if obj_id in memo:
@@ -121,7 +146,7 @@ def _sanitize_recursive(obj: Any, memo: dict[int, Any], has_tensor: list[bool]) 
         changed = False
         items = []
         for k, v in obj.items():
-            new_v = _sanitize_recursive(v, memo, has_tensor)
+            new_v = _sanitize_recursive(v, memo, has_tensor, probe_cuda_ipc)
             if new_v is not v:
                 changed = True
             items.append((k, new_v))
@@ -144,7 +169,7 @@ def _sanitize_recursive(obj: Any, memo: dict[int, Any], has_tensor: list[bool]) 
         changed = False
         items = []
         for item in obj:
-            new_item = _sanitize_recursive(item, memo, has_tensor)
+            new_item = _sanitize_recursive(item, memo, has_tensor, probe_cuda_ipc)
             if new_item is not item:
                 changed = True
             items.append(new_item)
@@ -161,7 +186,7 @@ def _sanitize_recursive(obj: Any, memo: dict[int, Any], has_tensor: list[bool]) 
         changed = False
         items = []
         for v in obj:
-            new_v = _sanitize_recursive(v, memo, has_tensor)
+            new_v = _sanitize_recursive(v, memo, has_tensor, probe_cuda_ipc)
             if new_v is not v:
                 changed = True
             items.append(new_v)
@@ -175,7 +200,7 @@ def _sanitize_recursive(obj: Any, memo: dict[int, Any], has_tensor: list[bool]) 
         changed = False
         items = []
         for v in obj:
-            new_v = _sanitize_recursive(v, memo, has_tensor)
+            new_v = _sanitize_recursive(v, memo, has_tensor, probe_cuda_ipc)
             if new_v is not v:
                 changed = True
             items.append(new_v)
@@ -188,7 +213,7 @@ def _sanitize_recursive(obj: Any, memo: dict[int, Any], has_tensor: list[bool]) 
         changed_fields: dict[str, Any] = {}
         for f in dataclasses.fields(obj):
             old_val = getattr(obj, f.name)
-            new_val = _sanitize_recursive(old_val, memo, has_tensor)
+            new_val = _sanitize_recursive(old_val, memo, has_tensor, probe_cuda_ipc)
             if new_val is not old_val:
                 changed_fields[f.name] = new_val
         if not changed_fields:
@@ -214,13 +239,33 @@ def _sanitize_recursive(obj: Any, memo: dict[int, Any], has_tensor: list[bool]) 
     return obj
 
 
-def sanitize_for_ipc_with_info(obj: Any) -> tuple[Any, bool]:
+def _is_ipc_republish_error(exc: BaseException) -> bool:
+    return isinstance(exc, RuntimeError) and "received from another process" in str(exc)
+
+
+def sanitize_for_ipc_with_info(
+    obj: Any, *, probe_cuda_ipc: bool = True
+) -> tuple[Any, bool]:
     """
     Like `sanitize_for_ipc(obj)`, but returns `(sanitized_obj, has_tensor)` in a
     single traversal so callers can avoid a second walk to detect tensors.
+
+    When `probe_cuda_ipc=False`, compiled-graph outputs (`_from_graph_pool`) are
+    still cloned eagerly, while IPC-received CUDA tensors are left to be caught
+    lazily on pickling to avoid a redundant `reduce_tensor()` call on locally
+    owned CUDA tensors.
     """
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes, bytearray, IpcEventCuda)):
+        return obj, False
+    if isinstance(obj, torch.Tensor):
+        needs_clone = (
+            _is_ipc_received(obj)
+            if probe_cuda_ipc
+            else getattr(obj, "_from_graph_pool", False)
+        )
+        return (obj.clone() if needs_clone else obj), True
     has_tensor = [False]
-    return _sanitize_recursive(obj, {}, has_tensor), has_tensor[0]
+    return _sanitize_recursive(obj, {}, has_tensor, probe_cuda_ipc), has_tensor[0]
 
 
 def sanitize_for_ipc(obj: Any) -> Any:
@@ -234,13 +279,17 @@ def sanitize_for_ipc(obj: Any) -> Any:
         -> traversed recursively with cycle detection, copy-on-write, preserving container types
       - anything else -> returned unchanged
     """
-    return _sanitize_recursive(obj, {}, [False])
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes, bytearray, IpcEventCuda)):
+        return obj
+    if isinstance(obj, torch.Tensor):
+        return obj.clone() if _is_ipc_received(obj) else obj
+    return _sanitize_recursive(obj, {}, [False], True)
 
 
 def _deliver_to_subscribers(
     topic: str,
     data: Any,
-    subscribers: list,
+    subscribers: Any,
     log: logging.Logger,
     has_tensor: bool = False,
 ) -> tuple[int, list[str]]:
@@ -254,12 +303,21 @@ def _deliver_to_subscribers(
 
     delivered = 0
     dead_ids: list[str] = []
+    sanitized_fallback = False
     for sub_id, subscriber in subscribers:
         try:
             if payload_bytes is not None:
                 subscriber.queue.send_bytes(payload_bytes)
             else:
-                subscriber.queue.put(data)
+                try:
+                    subscriber.queue.put(data)
+                except RuntimeError as e:
+                    if not sanitized_fallback and _is_ipc_republish_error(e):
+                        data = sanitize_for_ipc(data)
+                        sanitized_fallback = True
+                        subscriber.queue.put(data)
+                    else:
+                        raise
             delivered += 1
         except (BrokenPipeError, EOFError, OSError, ValueError) as e:
             log.warning(
@@ -285,12 +343,154 @@ def _deliver_to_subscribers(
 # IPC event pool for cross-process CUDA synchronization.
 # =====================================================================
 
+_SLOT_ID_COUNTER = itertools.count(1)
+_CONSUMER_CACHE_LOCK = threading.Lock()
+_CONSUMER_EVENT_CACHE: OrderedDict[tuple[int, int], tuple[cuda.Event, cuda.Event]] = OrderedDict()
+_CONSUMER_SHM_CACHE: OrderedDict[str, tuple[SharedMemory, memoryview]] = OrderedDict()
+_MAX_CONSUMER_EVENT_CACHE = 4096
+_MAX_CONSUMER_SHM_CACHE = 512
+
+
+def _cleanup_producer_shm(shm: SharedMemory, view: memoryview) -> None:
+    try:
+        view.release()
+    except Exception:
+        pass
+    try:
+        shm.close()
+    except Exception:
+        pass
+    try:
+        shm.unlink()
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+
+
+def _close_consumer_shm_entry(shm: SharedMemory, view: memoryview) -> None:
+    try:
+        view.release()
+    except Exception:
+        pass
+    try:
+        shm.close()
+    except Exception:
+        pass
+
+
+def _cleanup_consumer_shm_cache() -> None:
+    with _CONSUMER_CACHE_LOCK:
+        entries = list(_CONSUMER_SHM_CACHE.values())
+        _CONSUMER_SHM_CACHE.clear()
+        _CONSUMER_EVENT_CACHE.clear()
+    for shm, view in entries:
+        _close_consumer_shm_entry(shm, view)
+
+
+atexit.register(_cleanup_consumer_shm_cache)
+
+
+def _open_consumer_shm_untracked(shm_name: str) -> SharedMemory:
+    try:
+        return SharedMemory(name=shm_name, create=False, track=False)  # type: ignore[call-arg]
+    except TypeError:
+        shm = SharedMemory(name=shm_name, create=False)
+        try:
+            from multiprocessing import resource_tracker
+
+            resource_tracker.unregister(getattr(shm, "_name", f"/{shm_name}"), "shared_memory")
+        except Exception:
+            pass
+        return shm
+
+
+def _reconstruct_cached_ipc_event(
+    slot_uid: tuple[int, int],
+    device_idx: int,
+    ready_handle: bytes,
+    release_handle: bytes,
+    shm_name: str,
+    slot_idx: int,
+    seq: int,
+) -> "IpcEventCuda":
+    with _CONSUMER_CACHE_LOCK:
+        events = _CONSUMER_EVENT_CACHE.get(slot_uid)
+        if events is None:
+            ready_ev = cast(cuda.Event, cuda.Event.from_ipc_handle(device_idx, ready_handle))
+            release_ev = cast(cuda.Event, cuda.Event.from_ipc_handle(device_idx, release_handle))
+            events = (ready_ev, release_ev)
+            _CONSUMER_EVENT_CACHE[slot_uid] = events
+            if len(_CONSUMER_EVENT_CACHE) > _MAX_CONSUMER_EVENT_CACHE:
+                _CONSUMER_EVENT_CACHE.popitem(last=False)
+        else:
+            _CONSUMER_EVENT_CACHE.move_to_end(slot_uid)
+
+        shm_entry = _CONSUMER_SHM_CACHE.get(shm_name)
+        if shm_entry is None:
+            shm = _open_consumer_shm_untracked(shm_name)
+            assert shm.buf is not None
+            view = memoryview(shm.buf).cast("q")
+            shm_entry = (shm, view)
+            _CONSUMER_SHM_CACHE[shm_name] = shm_entry
+            if len(_CONSUMER_SHM_CACHE) > _MAX_CONSUMER_SHM_CACHE:
+                _, (old_shm, old_view) = _CONSUMER_SHM_CACHE.popitem(last=False)
+                _close_consumer_shm_entry(old_shm, old_view)
+        else:
+            _CONSUMER_SHM_CACHE.move_to_end(shm_name)
+
+    return IpcEventCuda(
+        ready=events[0],
+        release=events[1],
+        _seq=seq,
+        _ack_view=shm_entry[1],
+        _slot_idx=slot_idx,
+        _slot_uid=slot_uid,
+        _device_idx=device_idx,
+        _ready_handle=ready_handle,
+        _release_handle=release_handle,
+        _shm_name=shm_name,
+    )
+
+
 @dataclass
 class IpcEventCuda:
     ready: cuda.Event
     release: cuda.Event
     _ack_seq: torch.Tensor | None = None
     _seq: int = 0
+    _ack_view: memoryview | None = None
+    _slot_idx: int = 0
+    _slot_uid: tuple[int, int] | None = None
+    _device_idx: int = 0
+    _ready_handle: bytes | None = None
+    _release_handle: bytes | None = None
+    _shm_name: str | None = None
+    _cleared: bool = False
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        if (
+            self._slot_uid is not None
+            and self._shm_name is not None
+            and self._ready_handle is not None
+            and self._release_handle is not None
+        ):
+            return (
+                _reconstruct_cached_ipc_event,
+                (
+                    self._slot_uid,
+                    self._device_idx,
+                    self._ready_handle,
+                    self._release_handle,
+                    self._shm_name,
+                    self._slot_idx,
+                    self._seq,
+                ),
+            )
+        return (
+            IpcEventCuda,
+            (self.ready, self.release, self._ack_seq, self._seq),
+        )
 
     def record(self, stream: cuda.Stream | None = None) -> None:
         """Record the ready event on ``stream`` (or the producer's current CUDA stream)."""
@@ -303,14 +503,24 @@ class IpcEventCuda:
     def clear(self) -> None:
         """Signal that the consumer has finished reading the data."""
         self.release.record()
-        if self._ack_seq is not None:
+        if self._ack_view is not None:
+            self._ack_view[self._slot_idx] = self._seq
+        elif self._ack_seq is not None:
             self._ack_seq[0] = self._seq
 
     def is_cleared(self) -> bool:
         """Return True once the consumer has called clear() for this generation and GPU work completed."""
-        if self._ack_seq is not None and int(self._ack_seq[0].item()) < self._seq:
+        if self._cleared:
+            return True
+        if self._ack_view is not None:
+            if int(self._ack_view[self._slot_idx]) < self._seq:
+                return False
+        elif self._ack_seq is not None and int(self._ack_seq[0].item()) < self._seq:
             return False
-        return self.release.query()
+        if self.release.query():
+            self._cleared = True
+            return True
+        return False
 
 
 class _IpcEventSlot:
@@ -320,23 +530,54 @@ class _IpcEventSlot:
 
     CUDA events are level-triggered (`event.query()` is True before any
     `record()` and stays True after completion). Pairing `consumed_event`
-    with a shared CPU sequence tensor ensures the producer only considers a
+    with a shared CPU sequence counter ensures the producer only considers a
     slot acknowledged once the consumer has called `clear()` for the current
     generation AND the consumer's GPU stream has completed `consumed_event`.
     """
-    __slots__ = ("produced_event", "consumed_event", "ack_seq", "expected_seq", "produced_at")
+    __slots__ = (
+        "produced_event",
+        "consumed_event",
+        "ack_seq",
+        "ack_view",
+        "slot_idx",
+        "shm_name",
+        "slot_uid",
+        "device_idx",
+        "produced_handle",
+        "consumed_handle",
+        "expected_seq",
+        "produced_at",
+    )
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        ack_view: memoryview | None = None,
+        shm_name: str | None = None,
+        slot_idx: int = 0,
+    ) -> None:
         self.produced_event = cuda.Event(interprocess=True)
         self.consumed_event = cuda.Event(interprocess=True)
-        self.ack_seq = torch.zeros(1, dtype=torch.int64).share_memory_()
+        self.ack_view = ack_view
+        self.shm_name = shm_name
+        self.slot_idx = slot_idx
+        self.ack_seq: torch.Tensor | None = (
+            None if ack_view is not None else torch.zeros(1, dtype=torch.int64).share_memory_()
+        )
+        self.slot_uid: tuple[int, int] = (os.getpid(), next(_SLOT_ID_COUNTER))
+        self.device_idx: int = cuda.current_device()
+        self.produced_handle: bytes = self.produced_event.ipc_handle()
+        self.consumed_handle: bytes = self.consumed_event.ipc_handle()
         self.expected_seq: int = 0
         self.produced_at: float | None = None  # time.monotonic() of last use; None = never used
 
     def is_free(self) -> bool:
         if self.produced_at is None:
             return True
-        if int(self.ack_seq[0].item()) < self.expected_seq:
+        if self.ack_view is not None:
+            if int(self.ack_view[self.slot_idx]) < self.expected_seq:
+                return False
+        elif self.ack_seq is not None and int(self.ack_seq[0].item()) < self.expected_seq:
             return False
         return self.consumed_event.query()
 
@@ -348,6 +589,13 @@ class _IpcEventSlot:
             release=self.consumed_event,
             _ack_seq=self.ack_seq,
             _seq=self.expected_seq,
+            _ack_view=self.ack_view,
+            _slot_idx=self.slot_idx,
+            _slot_uid=self.slot_uid,
+            _device_idx=self.device_idx,
+            _ready_handle=self.produced_handle,
+            _release_handle=self.consumed_handle,
+            _shm_name=self.shm_name,
         )
 
 
@@ -367,7 +615,29 @@ class IpcEventPoolManaged:
     def __init__(self, size: int = 4, stale_after_s: float = 30.0):
         self.size = size
         self.stale_after_s = stale_after_s
-        self._slots: list[_IpcEventSlot] = [_IpcEventSlot() for _ in range(size)]
+        self._shm: SharedMemory | None = None
+        self._ack_view: memoryview | None = None
+        self._shm_finalizer: weakref.finalize | None = None
+        shm_name: str | None = None
+        try:
+            shm = SharedMemory(create=True, size=size * 8)
+            assert shm.buf is not None
+            view = memoryview(shm.buf).cast("q")
+            for i in range(size):
+                view[i] = 0
+            self._shm = shm
+            self._ack_view = view
+            shm_name = shm.name
+            self._shm_finalizer = weakref.finalize(self, _cleanup_producer_shm, shm, view)
+        except Exception:
+            self._shm = None
+            self._ack_view = None
+            shm_name = None
+
+        self._slots: list[_IpcEventSlot] = [
+            _IpcEventSlot(ack_view=self._ack_view, shm_name=shm_name, slot_idx=i)
+            for i in range(size)
+        ]
         self._rr_idx = 0
 
     def acquire(self, stream_id: str = "") -> IpcEventCuda:
@@ -481,12 +751,11 @@ class KeyedIpcEventPool:
             event.record(stream)
         else:
             event.record()
-        self.collect_cleared()
         slot_key = (key, id(getattr(event, "ready", event)))
+        self._inflight.pop(slot_key, None)
+        self.collect_cleared()
         if tensors:
             self._inflight[slot_key] = (tensors, event)
-        else:
-            self._inflight.pop(slot_key, None)
         return event
 
     def collect_cleared(self) -> int:

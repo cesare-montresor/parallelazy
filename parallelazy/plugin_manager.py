@@ -802,7 +802,6 @@ class PluginManager:
             for plugin_id in plugin_ids:
                 self.unload_plugin(plugin_id)
         self.shutdown_env_dispatcher()
-        release_cuda_ipc()
         if getattr(self, "_logging", None) is not None:
             self._logging.close()
 
@@ -1140,12 +1139,13 @@ class PluginManager:
         Returns:
             Number of subscribers that received the message
         """
-        data, has_tensor = sanitize_for_ipc_with_info(data)
         with self._plugins_lock:
             subscribers = list(self._topic_subscribers.get(topic, {}).items())
 
         if not subscribers:
             return 0
+
+        data, has_tensor = sanitize_for_ipc_with_info(data, probe_cuda_ipc=False)
 
         delivered, dead_ids = _deliver_to_subscribers(
             topic, data, subscribers, self.logger, has_tensor=has_tensor
@@ -1220,16 +1220,16 @@ class PluginManager:
         plugin_rpc.on_request(CommandType.PLUGIN_STATUS_ALL, self._respond_plugin_status_all)
         plugin_rpc.on_request(CommandType.PLUGIN_ERRORS, self._respond_plugin_errors)
 
-        plugin_rpc.on_request(CommandType.ENV_SET, self._respond_env_set)
-        plugin_rpc.on_request(CommandType.ENV_GET, self._respond_env_get)
-        plugin_rpc.on_request(CommandType.ENV_GET_ALL, self._respond_env_get_all)
-        plugin_rpc.on_request(CommandType.ENV_SUBSCRIBE, self._respond_env_subscribe) 
-        plugin_rpc.on_request(CommandType.ENV_UNSUBSCRIBE, self._respond_env_unsubscribe)
+        plugin_rpc.on_request(CommandType.ENV_SET, self._respond_env_set, inline=True)
+        plugin_rpc.on_request(CommandType.ENV_GET, self._respond_env_get, inline=True)
+        plugin_rpc.on_request(CommandType.ENV_GET_ALL, self._respond_env_get_all, inline=True)
+        plugin_rpc.on_request(CommandType.ENV_SUBSCRIBE, self._respond_env_subscribe, inline=True)
+        plugin_rpc.on_request(CommandType.ENV_UNSUBSCRIBE, self._respond_env_unsubscribe, inline=True)
         
         plugin_rpc.on_request(CommandType.TOPIC_SUBSCRIBE, self._respond_topic_subscribe)
         plugin_rpc.on_request(CommandType.TOPIC_UNSUBSCRIBE, self._respond_topic_unsubscribe)
         plugin_rpc.on_request(CommandType.TOPIC_ANNOUNCE, self._respond_topic_announce)
-        plugin_rpc.on_request(CommandType.TOPIC_LIST, self._respond_topic_list)
+        plugin_rpc.on_request(CommandType.TOPIC_LIST, self._respond_topic_list, inline=True)
 
     # ========================================================================
     # LIFECYCLE: 

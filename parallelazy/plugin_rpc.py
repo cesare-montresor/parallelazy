@@ -2,11 +2,11 @@
 
 import itertools
 import logging
+import selectors
 import threading
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from multiprocessing.connection import wait
 from typing import Any
 
 from parallelazy.plugin_data import (
@@ -37,7 +37,11 @@ from parallelazy.plugin_data import (
     Response,
     Subscriber,
 )
-from parallelazy.plugin_transport import sanitize_for_ipc
+from parallelazy.plugin_transport import (
+    _is_ipc_republish_error,
+    sanitize_for_ipc,
+    sanitize_for_ipc_with_info,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +107,7 @@ class PluginCoreRPC:
         self.timeout = timeout
         
         self.command_handlers: dict[str, RequestCallback] = {}
+        self._inline_commands: set[str] = set()
 
         self.uid = MessageUID()
         self._running = True
@@ -117,6 +122,7 @@ class PluginCoreRPC:
         self._commands_condition = threading.Condition()
         self._accepting_commands = True
         self._active_commands: dict[str, int] = {}
+        self._command_waiters = 0
         
         # Reader thread routes Responses to reply slots
         self._reader = threading.Thread(target=self._channel_listener, daemon=True)
@@ -190,12 +196,16 @@ class PluginCoreRPC:
         """Wait for accepted command handlers to finish, except excluded commands."""
         excluded = {str(command) for command in exclude}
         with self._commands_condition:
-            self._commands_condition.wait_for(
-                lambda: not any(
-                    command not in excluded and count
-                    for command, count in self._active_commands.items()
+            self._command_waiters += 1
+            try:
+                self._commands_condition.wait_for(
+                    lambda: not any(
+                        command not in excluded and count
+                        for command, count in self._active_commands.items()
+                    )
                 )
-            )
+            finally:
+                self._command_waiters -= 1
 
     def drain_commands(self) -> None:
         """Stop the reader and wait for accepted handlers to respond."""
@@ -255,19 +265,35 @@ class PluginCoreRPC:
                 message_id=req.message_id,
             )
 
-        pending_request = PendingRequest(req.message_id, on_timeout=self._evict_pending)
+        message_id = req.message_id
+        pending_request = PendingRequest(message_id, on_timeout=self._evict_pending)
         with self._pending_lock:
             if not self._running or self._disconnected:
                 pending_request.set_error(
                     ConnectionError(f"Peer disconnected for plugin '{self.plugin_id}'")
                 )
                 return pending_request
-            self._pending[req.message_id] = pending_request
+            self._pending[message_id] = pending_request
 
         try:
             self.channel.send(req)
+        except RuntimeError as e:
+            if _is_ipc_republish_error(e):
+                req = sanitize_for_ipc(req)
+                try:
+                    self.channel.send(req)
+                except Exception as retry_err:
+                    self._evict_pending(message_id)
+                    if isinstance(retry_err, (EOFError, OSError, BrokenPipeError, ValueError)):
+                        self._disconnected = True
+                    pending_request.set_error(retry_err)
+                    return pending_request
+                return pending_request
+            self._evict_pending(message_id)
+            pending_request.set_error(e)
+            return pending_request
         except Exception as e:
-            self._evict_pending(req.message_id)
+            self._evict_pending(message_id)
             if isinstance(e, (EOFError, OSError, BrokenPipeError, ValueError)):
                 self._disconnected = True
             pending_request.set_error(e)
@@ -282,7 +308,8 @@ class PluginCoreRPC:
             logger.debug(f"Plugin {self.plugin_id} RPC is shutting down, response discarded")
             return None
 
-        result = sanitize_for_ipc(result)
+        if result is not None:
+            result, _ = sanitize_for_ipc_with_info(result, probe_cuda_ipc=False)
         error = str(error) if error else None
 
         resp = Response(result=result, error=error)
@@ -291,6 +318,15 @@ class PluginCoreRPC:
         
         try:
             self.channel.send(resp)
+        except RuntimeError as e:
+            if _is_ipc_republish_error(e):
+                resp.result = sanitize_for_ipc(resp.result)
+                try:
+                    self.channel.send(resp)
+                except OSError:
+                    logger.debug(f"Plugin {self.plugin_id} could not send response (channel closed)")
+            else:
+                raise
         except OSError:
             # Channel is closed, likely during shutdown
             logger.debug(f"Plugin {self.plugin_id} could not send response (channel closed)")
@@ -308,45 +344,58 @@ class PluginCoreRPC:
         Puts each Response into its pending request's queue.
         Warns on orphaned responses (request already timed out).
         """
-        while self._running:
+        shutdown_recv = self._shutdown.receiver
+        if shutdown_recv is None:
+            return
+        recv_conn = self.channel._receive._conn
+        shutdown_conn = shutdown_recv._conn
+        selector = selectors.DefaultSelector()
+        try:
             try:
-                shutdown_recv = self._shutdown.receiver
-                if shutdown_recv is None:
+                selector.register(recv_conn, selectors.EVENT_READ, data="data")
+                selector.register(shutdown_conn, selectors.EVENT_READ, data="stop")
+            except (OSError, ValueError):
+                return
+
+            while self._running:
+                try:
+                    events = selector.select()
+                    for key, _ in events:
+                        if key.data == "stop":
+                            self._shutdown.get()
+                            logger.debug(f"Plugin {self.plugin_id} received shutdown sentinel on channel")
+                            return
+                    message = self.channel.receive()
+                    if isinstance(message, Request):
+                        self._handle_request(message)
+                    elif isinstance(message, Response):
+                        self._handle_response(message)
+                    else:
+                        logger.error(f"Received unknown message type: {message}")
+                except (EOFError, OSError, ValueError):
+                    # Channel closed or peer disconnected
+                    self._disconnected = True
+                    self._fail_pending_requests(
+                        ConnectionError(f"Peer disconnected for plugin '{self.plugin_id}'")
+                    )
+                    if self._running and self._on_disconnect is not None:
+                        try:
+                            self._on_disconnect()
+                        except Exception:
+                            logger.debug(
+                                "Error in disconnect callback for plugin '%s'",
+                                self.plugin_id,
+                                exc_info=True,
+                            )
                     break
-                ready = wait([self.channel._receive._conn, shutdown_recv._conn])
-                if shutdown_recv._conn in ready:
-                    self._shutdown.get()
-                    logger.debug(f"Plugin {self.plugin_id} received shutdown sentinel on channel")
-                    break
-                message = self.channel.receive()
-                if isinstance(message, Request):
-                    self._handle_request(message)
-                elif isinstance(message, Response):   
-                    self._handle_response(message)
-                else:
-                    logger.error(f"Received unknown message type: {message}")
-            except (EOFError, OSError, ValueError):
-                # Channel closed or peer disconnected
-                self._disconnected = True
-                self._fail_pending_requests(
-                    ConnectionError(f"Peer disconnected for plugin '{self.plugin_id}'")
-                )
-                if self._running and self._on_disconnect is not None:
-                    try:
-                        self._on_disconnect()
-                    except Exception:
-                        logger.debug(
-                            "Error in disconnect callback for plugin '%s'",
-                            self.plugin_id,
-                            exc_info=True,
-                        )
-                break
-            except Exception as e:
-                if self._running:
-                    logger.error(f"Response router error: {e}", exc_info=True)
-                else:
-                    # Expected during shutdown
-                    break
+                except Exception as e:
+                    if self._running:
+                        logger.error(f"Response router error: {e}", exc_info=True)
+                    else:
+                        # Expected during shutdown
+                        break
+        finally:
+            selector.close()
 
 
 
@@ -370,6 +419,10 @@ class PluginCoreRPC:
                     return
                 self._active_commands[cmd] = self._active_commands.get(cmd, 0) + 1
 
+            if cmd in self._inline_commands:
+                self._execute_command(req)
+                return
+
             try:
                 executor = (
                     self._env_executor
@@ -391,7 +444,8 @@ class PluginCoreRPC:
                 self._active_commands[command] = remaining
             else:
                 self._active_commands.pop(command, None)
-            self._commands_condition.notify_all()
+            if self._command_waiters > 0:
+                self._commands_condition.notify_all()
     
     def _handle_response(self, resp: Response) -> bool:
         """Route incoming response to pending request."""
@@ -441,16 +495,28 @@ class PluginCoreRPC:
             self._command_finished(cmd)
         
     
-    def on_request(self, command_name: str, func: RequestCallback) -> None:
+    def on_request(
+        self,
+        command_name: str,
+        func: RequestCallback,
+        *,
+        inline: bool = False,
+    ) -> None:
         """
         Register a command handler for an incoming message
         
         Args:
             command_name: Name of the command
             func: Function to handle the command
+            inline: If True, execute directly on the listener thread (only for fast,
+                non-blocking handlers that never perform nested RPC calls)
         """
         cmd = str(command_name)
         self.command_handlers[cmd] = func
+        if inline:
+            self._inline_commands.add(cmd)
+        else:
+            self._inline_commands.discard(cmd)
 
 
 class PluginLifeCycleRPC(PluginCoreRPC):
@@ -603,7 +669,7 @@ class PluginEnvRPC(PluginCoreRPC):
             value: Variable value
         """
         try:
-            value = sanitize_for_ipc(value)
+            value, _ = sanitize_for_ipc_with_info(value, probe_cuda_ipc=False)
             return self.request(RequestEnvSet(name=var_name, value=value))
         except Exception as e:
             logger.error(f"Failed to set env variable '{var_name}': {e}")
