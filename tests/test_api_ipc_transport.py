@@ -322,5 +322,187 @@ class UntrackedShmFallbackTests(unittest.TestCase):
             producer.unlink()
 
 
+class CudaAutoSyncPlugin(Plugin):
+    """Tests transparent GPU topic sync, parallel stream hooks, and explicit consume()."""
+
+    def on_start(self) -> None:
+        self._lock = threading.Lock()
+        self.received: list[Any] = []
+        topic_in = self.options.get("topic_in")
+        if topic_in:
+            assert self.topic_subscribe(topic_in, self._on_msg)
+
+    def _on_msg(self, payload: Any) -> None:
+        if isinstance(payload, dict) and "event" in payload:
+            # Explicit IpcEventCuda using non-blocking consume() context manager
+            consumer_stream = torch.cuda.Stream()
+            with torch.cuda.stream(consumer_stream):
+                with payload["event"].consume(stream=consumer_stream):
+                    val = float(payload["tensor"].sum().item())
+            with self._lock:
+                self.received.append(("explicit", val))
+            return
+        if isinstance(payload, dict) and "scores" in payload:
+            # Plain dict unwrapped transparently from _GpuSyncEnvelope
+            val = float(payload["scores"].sum().item())
+            with self._lock:
+                self.received.append((payload["layer_id"], val))
+            return
+        if isinstance(payload, torch.Tensor):
+            val = float(payload.sum().item())
+            with self._lock:
+                self.received.append(val)
+
+    def publish_hook_stream(self, topic: str, layer_id: str, value: float, sync_gpu: bool | None = True) -> int:
+        hook_stream = torch.cuda.Stream()
+        with torch.cuda.stream(hook_stream):
+            scores = torch.full((4,), value, device="cuda")
+        delivered = self.topic_publish(
+            topic,
+            {"layer_id": layer_id, "scores": scores},
+            sync_gpu=sync_gpu,
+            stream=hook_stream,
+            sync_key=layer_id,
+        )
+        return delivered
+
+    def drain_sync(self) -> bool:
+        return self.drain_gpu_sync(timeout=10.0, synchronize=True)
+
+    def publish_explicit_event(self, topic: str, value: float) -> int:
+        from parallelazy import KeyedIpcEventPool
+
+        pool = KeyedIpcEventPool(size=2)
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            t = torch.full((4,), value, device="cuda")
+            ev = pool.record("manual", t, stream=stream)
+        delivered = self.topic_publish(topic, {"tensor": t, "event": ev})
+        pool.drain(timeout=5.0, synchronize=True)
+        return delivered
+
+    def get_received(self) -> list[Any]:
+        with self._lock:
+            return list(self.received)
+
+    def main(self) -> None:
+        self.wait_for_stop()
+
+
+class DeviceBackendAndAutoSyncTests(unittest.TestCase):
+    def test_device_ipc_backend_registry_and_non_cuda_fallback(self):
+        from parallelazy import (
+            CudaIpcBackend,
+            get_device_ipc_backend,
+            register_device_ipc_backend,
+            release_device_ipc,
+        )
+        from parallelazy.plugin_transport import (
+            _DEVICE_IPC_BACKENDS,
+            _prepare_gpu_sync_wrapper,
+        )
+
+        cuda_backend = get_device_ipc_backend("cuda")
+        self.assertIsInstance(cuda_backend, CudaIpcBackend)
+        self.assertTrue(cuda_backend.supports_ipc_events())
+
+        # Custom non-CUDA backend without interprocess GPU events falls back to synchronize()
+        sync_calls: list[Any] = []
+        release_calls: list[str] = []
+
+        class _FakeXpuBackend:
+            device_type = "fake_xpu"
+
+            def is_initialized(self) -> bool:
+                return True
+
+            def release_ipc(self) -> None:
+                release_calls.append("released")
+
+            def synchronize(self, stream: Any = None) -> None:
+                sync_calls.append(stream)
+
+            def supports_ipc_events(self) -> bool:
+                return False
+
+            def create_event_pool(self, size: int = 8, stale_after_s: float = 30.0) -> Any:
+                raise NotImplementedError
+
+        register_device_ipc_backend(_FakeXpuBackend())
+        try:
+            self.assertIs(get_device_ipc_backend("fake_xpu").device_type, "fake_xpu")
+            release_device_ipc()
+            self.assertEqual(release_calls, ["released"])
+
+            # Verify fallback backend synchronizes eagerly when _prepare_gpu_sync_wrapper runs
+            from unittest.mock import patch
+
+            fake_tensor = torch.ones(2)
+            with patch(
+                "parallelazy.plugin_transport._inspect_gpu_payload",
+                return_value=({"fake_xpu"}, [fake_tensor], False),
+            ):
+                wrapper = _prepare_gpu_sync_wrapper(
+                    "t",
+                    fake_tensor,
+                    has_tensor=True,
+                    stream="mock-stream",
+                    sync_key=None,
+                    get_event_pool=lambda _dt, _dev: None,  # type: ignore[return-value]
+                )
+            self.assertIsNone(wrapper)
+            self.assertEqual(sync_calls, ["mock-stream"])
+        finally:
+            _DEVICE_IPC_BACKENDS.pop("fake_xpu", None)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_transparent_auto_sync_gpu_fanout_parallel_stream_and_explicit_consume(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with make_manager(tmpdir, timeout_start=15.0, auto_sync_gpu=True) as manager:
+                prod = CudaAutoSyncPlugin.Descriptor("1.0.0", "tests", name="gpu-prod")
+                sub1 = CudaAutoSyncPlugin.Descriptor(
+                    "1.0.0", "tests", name="gpu-sub-1", options={"topic_in": "scores"}
+                )
+                sub2 = CudaAutoSyncPlugin.Descriptor(
+                    "1.0.0", "tests", name="gpu-sub-2", options={"topic_in": "scores"}
+                )
+                self.assertEqual(
+                    manager.load_plugins([prod, sub1, sub2]),
+                    {"gpu-prod": True, "gpu-sub-1": True, "gpu-sub-2": True},
+                )
+                self.assertEqual(
+                    manager.start_all_plugins(),
+                    {"gpu-prod": True, "gpu-sub-1": True, "gpu-sub-2": True},
+                )
+
+                # 1. Transparent auto_sync_gpu=True across 1-to-2 fan-out with parallel stream + sync_key
+                self.assertEqual(
+                    manager.plugin_call("gpu-prod", "publish_hook_stream", "scores", "layer0", 3.0, None),
+                    2,
+                )
+                self.assertEqual(
+                    manager.plugin_call("gpu-prod", "publish_hook_stream", "scores", "layer1", 5.0, True),
+                    2,
+                )
+                # 1b. Explicit mid-lifecycle drain before signaling completion
+                self.assertTrue(manager.plugin_call("gpu-prod", "drain_sync"))
+
+                # 2. Explicit IpcEventCuda inside payload is NOT double-wrapped when auto_sync_gpu=True
+                self.assertEqual(
+                    manager.plugin_call("gpu-prod", "publish_explicit_event", "scores", 7.0),
+                    2,
+                )
+
+                expected = [("layer0", 12.0), ("layer1", 20.0), ("explicit", 28.0)]
+                wait_until(
+                    lambda: manager.plugin_call("gpu-sub-1", "get_received") == expected,
+                    timeout=10.0,
+                )
+                wait_until(
+                    lambda: manager.plugin_call("gpu-sub-2", "get_received") == expected,
+                    timeout=10.0,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

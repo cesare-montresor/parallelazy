@@ -27,6 +27,7 @@ class PluginRuntimeSettings:
     display_logs: bool
     write_logs: bool = True
     timeout_request: float = 5.0
+    auto_sync_gpu: bool = False
 
 
 def resolve_directory(path: str, base_dir: str | None = None) -> str:

@@ -229,7 +229,7 @@ to inspect all loaded plugins.
 - `env_get(name=None, default=None)`
 - `env_subscribe(plugin_id, var_name)`
 - `env_unsubscribe(plugin_id, var_name)`
-- `topic_publish(topic, data) -> int`
+- `topic_publish(topic, data, *, sync_gpu=None, stream=None, sync_key=None) -> int`
 - `topic_list(plugin_id=None) -> list[str]`
 
 Manager-side subscriptions are useful for registering routing state; plugin
@@ -249,7 +249,7 @@ The thread-safe local environment implementation exposes:
 Use it directly for local application state; use `PluginManager` or `Plugin`
 for cross-process state.
 
-## Concurrency & CUDA IPC helpers
+## Concurrency & GPU/Device IPC helpers
 
 - `KeyedCoalescingExecutor(handler, *, max_workers=4, thread_name_prefix="parallelazy-coalesce", on_error=None)`
   runs `handler(key, payload)` in a thread pool with at most one active task per key
@@ -257,10 +257,25 @@ for cross-process state.
   `drain(timeout=None) -> bool`, `shutdown(wait=True, cancel_pending=False)`, context-manager
   usage, and `active_count`, `pending_count`, `dropped_count` properties.
 - `KeyedIpcEventPool(size=8, stale_after_s=30.0)` manages per-key `IpcEventPoolManaged`
-  instances with in-flight tensor retention until consumer `event.clear()` (or slot reclamation).
-  Exposes `acquire(key)`, `record(key, *tensors, stream=None)`, `collect_cleared()`,
-  `has_busy()`, `drain(timeout=30.0, poll_s=0.005, *, synchronize=False)`, `inflight_count`,
-  and `keys`. `IpcEventCuda.record(stream=None)` also accepts an optional `torch.cuda.Stream`.
+  instances with cached IPC event handles, shared-memory acknowledgements, and in-flight tensor
+  retention until consumer `event.clear()` (or slot reclamation). Exposes `acquire(key)`,
+  `record(key, *tensors, stream=None)`, `collect_cleared()`, `has_busy()`,
+  `drain(timeout=30.0, poll_s=0.005, *, synchronize=False)`, `inflight_count`, and `keys`.
+- `IpcEventCuda` (conforming to the `IpcEvent` protocol) supports `record(stream=None)`,
+  `wait(stream=None)` (host-blocking when `stream=None`, non-blocking stream wait when `stream`
+  is given), `wait_stream(stream=None)`, `clear(stream=None)`, `is_cleared()`, blocking `with event:`,
+  and non-blocking `with event.consume(stream=None):`.
+- Transparent topic GPU synchronization: pass `sync_gpu=True` to `topic_publish(topic, data, *, sync_gpu=None, stream=None, sync_key=None)`
+  (or enable globally via `PluginManager(..., auto_sync_gpu=True)`). Non-CPU tensors are
+  automatically synchronized across processes using per-subscriber cached GPU events with
+  non-blocking stream waits on the subscriber (and producer-side `synchronize()` fallback for
+  non-CUDA accelerators without interprocess GPU events). Payloads already carrying an explicit
+  `IpcEvent` are not double-wrapped. Call `drain_gpu_sync(timeout=30.0, *, synchronize=False) -> bool`
+  on a `Plugin` or `PluginManager` to explicitly drain in-flight auto-sync events before
+  checkpointing or signaling completion.
+- Backend registry: `DeviceIpcBackend`, `CudaIpcBackend`, `register_device_ipc_backend(backend)`,
+  `get_device_ipc_backend(device_type)`, and `release_device_ipc()` (`release_cuda_ipc()` remains
+  as a backwards-compatible alias).
 
 ## Data types
 

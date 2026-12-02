@@ -250,9 +250,49 @@ class Plugin:
         """Unsubscribe from a data topic."""
         return self._worker.topic_unsubscribe(topic)
 
-    def topic_publish(self, topic: str, data: Any) -> int:
-        """Publish data to a topic. Returns the number of subscribers that received the message."""
-        return self._worker.topic_publish(topic, data)
+    def topic_publish(
+        self,
+        topic: str,
+        data: Any,
+        *,
+        sync_gpu: bool | None = None,
+        stream: Any = None,
+        sync_key: str | None = None,
+    ) -> int:
+        """Publish data to a topic. Returns the number of subscribers that received the message.
+
+        Args:
+            topic: Topic name.
+            data: Payload to deliver to subscribers.
+            sync_gpu: If ``True``, transparently attach cross-process GPU synchronization
+                for non-CPU tensors (non-blocking stream wait on subscribers, automatic
+                producer retention until consumed). Defaults to the manager's
+                ``auto_sync_gpu`` setting when ``None``.
+            stream: Optional device stream (e.g. a parallel ``torch.cuda.Stream`` in a
+                forward hook) on which to record readiness when ``sync_gpu`` is active.
+            sync_key: Optional logical pool key (e.g. a layer ID) for per-key event pool
+                isolation when ``sync_gpu`` is active. Defaults to ``topic``.
+        """
+        return self._worker.topic_publish(
+            topic,
+            data,
+            sync_gpu=sync_gpu,
+            stream=stream,
+            sync_key=sync_key,
+        )
+
+    def drain_gpu_sync(
+        self,
+        timeout: float = 30.0,
+        *,
+        synchronize: bool = False,
+    ) -> bool:
+        """Wait for all in-flight transparent GPU topic-sync events to be cleared by subscribers.
+
+        Useful at the end of a training/inference loop before saving checkpoints or
+        signaling completion (e.g. ``env_set("training_completed", True)``).
+        """
+        return self._worker.drain_gpu_sync(timeout=timeout, synchronize=synchronize)
 
     def topic_list(self, plugin_id: str | None = None) -> list[str]:
         """List available topics, or topics published by a specific plugin."""

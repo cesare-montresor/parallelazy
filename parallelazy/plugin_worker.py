@@ -60,8 +60,12 @@ from parallelazy.plugin_rpc import (
     RequestTopicUnsubscribe,
 )
 from parallelazy.plugin_transport import (
+    KeyedIpcEventPool,
     _deliver_to_subscribers,
-    release_cuda_ipc,
+    _GpuSyncEnvelope,
+    _prepare_gpu_sync_wrapper,
+    get_device_ipc_backend,
+    release_device_ipc,
     sanitize_for_ipc_with_info,
 )
 from parallelazy.utils import init_debugger, is_debugging_enabled
@@ -204,6 +208,9 @@ class PluginWorker:
         self.work_dir = runtime_settings.work_dir
         self.log_dir = runtime_settings.log_dir
         self.timeout_request = getattr(runtime_settings, "timeout_request", 5.0)
+        self._auto_sync_gpu = bool(getattr(runtime_settings, "auto_sync_gpu", False))
+        self._auto_gpu_event_pools: dict[tuple[str, Any], KeyedIpcEventPool] = {}
+        self._auto_gpu_event_lock = threading.Lock()
         self._is_running = False
         self._initialized: Event = initialized
         self._stopped: Event | None = stopped
@@ -393,7 +400,8 @@ class PluginWorker:
             logger.error(f"Failed to stop plugin: {e}", exc_info=True)
             self._record_error(e, source="on_stop")
 
-        release_cuda_ipc()
+        self._drain_auto_gpu_event_pools()
+        release_device_ipc()
 
         with self._lifecycle:
             if self.plugin is not None:
@@ -1229,7 +1237,89 @@ class PluginWorker:
 
             return True
 
-    def topic_publish(self, topic: str, data: Any) -> int:
+    def _get_auto_gpu_event_pool(
+        self, device_type: str, device: Any = None
+    ) -> KeyedIpcEventPool:
+        lock = getattr(self, "_auto_gpu_event_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._auto_gpu_event_lock = lock
+        pool_key = (device_type, getattr(device, "index", device))
+        with lock:
+            pools = getattr(self, "_auto_gpu_event_pools", None)
+            if pools is None:
+                pools = {}
+                self._auto_gpu_event_pools = pools
+            pool = pools.get(pool_key)
+            if pool is None:
+                backend = get_device_ipc_backend(device_type)
+
+                def _make_pool() -> Any:
+                    return backend.create_event_pool(
+                        size=8, stale_after_s=30.0, device=device
+                    )
+
+                pool = KeyedIpcEventPool(
+                    size=8,
+                    stale_after_s=30.0,
+                    pool_factory=_make_pool,
+                )
+                pools[pool_key] = pool
+            return pool
+
+    def drain_gpu_sync(
+        self,
+        timeout: float = 30.0,
+        *,
+        synchronize: bool = False,
+    ) -> bool:
+        """Wait for all transparent GPU topic-sync pools to drain within ``timeout``."""
+        pools = getattr(self, "_auto_gpu_event_pools", None)
+        if not pools:
+            return True
+        lock = getattr(self, "_auto_gpu_event_lock", None)
+        if lock is not None:
+            with lock:
+                pool_items = list(pools.items())
+        else:
+            pool_items = list(pools.items())
+        deadline = time.monotonic() + max(0.0, timeout)
+        all_drained = True
+        synced_types: set[str] = set()
+        for (dev_type, _dev_idx), pool in pool_items:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not pool.drain(timeout=remaining, synchronize=False):
+                all_drained = False
+            if synchronize and dev_type not in synced_types:
+                synced_types.add(dev_type)
+                get_device_ipc_backend(dev_type).synchronize()
+        return all_drained
+
+    def _drain_auto_gpu_event_pools(self) -> None:
+        pools = getattr(self, "_auto_gpu_event_pools", None)
+        if not pools:
+            return
+        drain_timeout = min(getattr(self, "timeout_request", 5.0), 5.0)
+        try:
+            self.drain_gpu_sync(timeout=drain_timeout, synchronize=False)
+        except Exception as e:
+            logger.debug("Error draining auto GPU event pool: %s", e)
+        lock = getattr(self, "_auto_gpu_event_lock", None)
+        if lock is not None:
+            with lock:
+                pools.clear()
+        else:
+            pools.clear()
+
+    def topic_publish(
+        self,
+        topic: str,
+        data: Any,
+        *,
+        sync_gpu: bool | None = None,
+        stream: Any = None,
+        sync_key: str | None = None,
+    ) -> int:
         if topic not in self.topic_published:
             if not self.topic_announce(topic):
                 return 0
@@ -1246,8 +1336,28 @@ class PluginWorker:
 
         data, has_tensor = sanitize_for_ipc_with_info(data, probe_cuda_ipc=False)
 
+        effective_sync = (
+            getattr(self, "_auto_sync_gpu", False) if sync_gpu is None else sync_gpu
+        )
+        wrap_for_subscriber = None
+        if effective_sync and has_tensor:
+            wrap_for_subscriber = _prepare_gpu_sync_wrapper(
+                topic,
+                data,
+                has_tensor=has_tensor,
+                stream=stream,
+                sync_key=sync_key,
+                get_event_pool=self._get_auto_gpu_event_pool,
+                pool_lock=getattr(self, "_auto_gpu_event_lock", None),
+            )
+
         delivered, dead_ids = _deliver_to_subscribers(
-            topic, data, subscribers, logger, has_tensor=has_tensor
+            topic,
+            data,
+            subscribers,
+            logger,
+            has_tensor=has_tensor,
+            wrap_for_subscriber=wrap_for_subscriber,
         )
 
         if dead_ids:
@@ -1431,7 +1541,16 @@ class PluginWorker:
 
                 # Call the plugin's callback with the new data
                 try:
-                    self._invoke_callback(registered.callback, data)
+                    if isinstance(data, _GpuSyncEnvelope):
+                        sync_event = data.event
+                        payload = data.payload
+                        sync_event.wait_stream()
+                        try:
+                            self._invoke_callback(registered.callback, payload)
+                        finally:
+                            sync_event.clear()
+                    else:
+                        self._invoke_callback(registered.callback, data)
                 except Exception as e:
                     logger.error(
                         "Error in topic '%s' callback: %s",

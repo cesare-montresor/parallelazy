@@ -11,11 +11,12 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
 from multiprocessing.shared_memory import SharedMemory
-from typing import Any, cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 import torch
 import torch.nn as nn
@@ -25,11 +26,155 @@ from torch.multiprocessing.reductions import reduce_tensor
 logger = logging.getLogger(__name__)
 
 
+# =====================================================================
+# Backend-agnostic GPU / accelerator IPC registry.
+# =====================================================================
+
+
+@runtime_checkable
+class IpcEvent(Protocol):
+    """Protocol for cross-process device synchronization events."""
+
+    def record(self, stream: Any = None) -> None: ...
+
+    def wait(self, stream: Any = None) -> None: ...
+
+    def wait_stream(self, stream: Any = None) -> None: ...
+
+    def clear(self, stream: Any = None) -> None: ...
+
+    def is_cleared(self) -> bool: ...
+
+
+@runtime_checkable
+class DeviceIpcBackend(Protocol):
+    """Protocol separating device-specific IPC mechanics from generic GPU orchestration."""
+
+    device_type: str
+
+    def is_initialized(self) -> bool: ...
+
+    def release_ipc(self) -> None: ...
+
+    def synchronize(self, stream: Any = None) -> None: ...
+
+    def supports_ipc_events(self) -> bool: ...
+
+    def create_event_pool(
+        self, size: int = 8, stale_after_s: float = 30.0, *, device: Any = None
+    ) -> Any: ...
+
+
+class CudaIpcBackend:
+    """CUDA / ROCm-HIP backend backed by ``torch.cuda`` interprocess IPC."""
+
+    device_type = "cuda"
+
+    def is_initialized(self) -> bool:
+        return cuda.is_initialized()
+
+    def release_ipc(self) -> None:
+        if cuda.is_initialized():
+            gc.collect()
+            cuda.ipc_collect()
+
+    def synchronize(self, stream: Any = None) -> None:
+        if not cuda.is_initialized():
+            return
+        if stream is not None:
+            stream.synchronize()
+        else:
+            cuda.current_stream().synchronize()
+
+    def supports_ipc_events(self) -> bool:
+        return True
+
+    def create_event_pool(
+        self, size: int = 8, stale_after_s: float = 30.0, *, device: Any = None
+    ) -> "IpcEventPoolManaged":
+        return IpcEventPoolManaged(size=size, stale_after_s=stale_after_s, device=device)
+
+
+class _GenericAcceleratorBackend:
+    """Fallback backend for non-CUDA PyTorch accelerators (e.g. XPU, MPS, NPU).
+
+    Performs producer-side stream/device synchronization before IPC transfer
+    when interprocess device events are not supported.
+    """
+
+    def __init__(self, device_type: str) -> None:
+        self.device_type = device_type
+
+    def _mod(self) -> Any:
+        return getattr(torch, self.device_type, None)
+
+    def is_initialized(self) -> bool:
+        mod = self._mod()
+        is_init = getattr(mod, "is_initialized", None)
+        if callable(is_init):
+            return bool(is_init())
+        return False
+
+    def release_ipc(self) -> None:
+        mod = self._mod()
+        ipc_collect = getattr(mod, "ipc_collect", None)
+        if callable(ipc_collect) and self.is_initialized():
+            gc.collect()
+            ipc_collect()
+
+    def synchronize(self, stream: Any = None) -> None:
+        if stream is not None and hasattr(stream, "synchronize"):
+            stream.synchronize()
+            return
+        mod = self._mod()
+        sync = getattr(mod, "synchronize", None)
+        if callable(sync):
+            sync()
+            return
+        accel = getattr(torch, "accelerator", None)
+        accel_sync = getattr(accel, "synchronize", None)
+        if callable(accel_sync):
+            accel_sync()
+
+    def supports_ipc_events(self) -> bool:
+        return False
+
+    def create_event_pool(
+        self, size: int = 8, stale_after_s: float = 30.0, *, device: Any = None
+    ) -> Any:
+        raise NotImplementedError(
+            f"Device backend {self.device_type!r} does not support interprocess GPU event pools"
+        )
+
+
+_DEVICE_IPC_BACKENDS: dict[str, DeviceIpcBackend] = {
+    "cuda": CudaIpcBackend(),
+}
+
+
+def register_device_ipc_backend(backend: DeviceIpcBackend) -> None:
+    """Register a custom :class:`DeviceIpcBackend` for ``backend.device_type``."""
+    _DEVICE_IPC_BACKENDS[backend.device_type] = backend
+
+
+def get_device_ipc_backend(device_type: str) -> DeviceIpcBackend:
+    """Return the registered :class:`DeviceIpcBackend` for ``device_type``, or a generic fallback."""
+    backend = _DEVICE_IPC_BACKENDS.get(device_type)
+    if backend is None:
+        backend = _GenericAcceleratorBackend(device_type)
+        _DEVICE_IPC_BACKENDS[device_type] = backend
+    return backend
+
+
+def release_device_ipc() -> None:
+    """Release cached device IPC handles across all initialized accelerator backends."""
+    for backend in list(_DEVICE_IPC_BACKENDS.values()):
+        backend.release_ipc()
+
+
 def release_cuda_ipc() -> None:
     """Release cached CUDA IPC handles if CUDA has been initialized in this process."""
-    if cuda.is_initialized():
-        gc.collect()
-        cuda.ipc_collect()
+    _DEVICE_IPC_BACKENDS["cuda"].release_ipc()
 
 
 def mark_graph_output(t: torch.Tensor) -> torch.Tensor:
@@ -294,10 +439,11 @@ def _deliver_to_subscribers(
     subscribers: Any,
     log: logging.Logger,
     has_tensor: bool = False,
+    wrap_for_subscriber: Callable[[str, Any], Any] | None = None,
 ) -> tuple[int, list[str]]:
     """Fan out a payload to subscribers, isolating failures and reporting dead IDs."""
     payload_bytes = None
-    if len(subscribers) > 1 and not has_tensor:
+    if len(subscribers) > 1 and not has_tensor and wrap_for_subscriber is None:
         try:
             payload_bytes = bytes(ForkingPickler.dumps(data))
         except Exception:
@@ -311,13 +457,19 @@ def _deliver_to_subscribers(
             if payload_bytes is not None:
                 subscriber.queue.send_bytes(payload_bytes)
             else:
+                item = wrap_for_subscriber(sub_id, data) if wrap_for_subscriber is not None else data
                 try:
-                    subscriber.queue.put(data)
+                    subscriber.queue.put(item)
                 except RuntimeError as e:
                     if not sanitized_fallback and _is_ipc_republish_error(e):
                         data = sanitize_for_ipc(data)
                         sanitized_fallback = True
-                        subscriber.queue.put(data)
+                        item = (
+                            wrap_for_subscriber(sub_id, data)
+                            if wrap_for_subscriber is not None
+                            else data
+                        )
+                        subscriber.queue.put(item)
                     else:
                         raise
             delivered += 1
@@ -339,6 +491,110 @@ def _deliver_to_subscribers(
                 exc_info=True,
             )
     return delivered, dead_ids
+
+
+@dataclass(slots=True)
+class _GpuSyncEnvelope:
+    """Internal wire wrapper carrying a transparent GPU synchronization event."""
+
+    payload: Any
+    event: Any
+
+
+def _inspect_gpu_payload(obj: Any) -> tuple[set[str], list[torch.Tensor], bool]:
+    """Return ``(device_types, gpu_tensors, has_explicit_event)`` for a payload."""
+    if isinstance(obj, torch.Tensor):
+        if obj.device.type != "cpu":
+            return {obj.device.type}, [obj], False
+        return set(), [], False
+
+    device_types: set[str] = set()
+    gpu_tensors: list[torch.Tensor] = []
+    has_event = False
+    seen: set[int] = set()
+
+    def _walk(item: Any) -> None:
+        nonlocal has_event
+        if item is None or isinstance(item, (bool, int, float, str, bytes, bytearray)):
+            return
+        if isinstance(item, IpcEventCuda) or isinstance(item, IpcEvent):
+            has_event = True
+            return
+        if isinstance(item, torch.Tensor):
+            if item.device.type != "cpu":
+                device_types.add(item.device.type)
+                gpu_tensors.append(item)
+            return
+        if isinstance(item, nn.Module):
+            for t in (*item.parameters(recurse=True), *item.buffers(recurse=True)):
+                if t.device.type != "cpu":
+                    device_types.add(t.device.type)
+                    gpu_tensors.append(t)
+            return
+        obj_id = id(item)
+        if obj_id in seen:
+            return
+        seen.add(obj_id)
+        if isinstance(item, dict):
+            for v in item.values():
+                _walk(v)
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            for v in item:
+                _walk(v)
+        elif dataclasses.is_dataclass(item) and not isinstance(item, type):
+            for f in dataclasses.fields(item):
+                _walk(getattr(item, f.name))
+
+    _walk(obj)
+    return device_types, gpu_tensors, has_event
+
+
+def _prepare_gpu_sync_wrapper(
+    topic: str,
+    data: Any,
+    *,
+    has_tensor: bool,
+    stream: Any,
+    sync_key: str | None,
+    get_event_pool: Callable[[str, Any], "KeyedIpcEventPool"],
+    pool_lock: threading.Lock | None = None,
+) -> Callable[[str, Any], Any] | None:
+    """Prepare a per-subscriber GPU sync envelope wrapper when ``data`` has GPU tensors."""
+    if not has_tensor:
+        return None
+    device_types, gpu_tensors, has_explicit_event = _inspect_gpu_payload(data)
+    if not gpu_tensors or has_explicit_event:
+        return None
+
+    event_backends: list[DeviceIpcBackend] = []
+    for dev_type in device_types:
+        backend = get_device_ipc_backend(dev_type)
+        if backend.supports_ipc_events():
+            event_backends.append(backend)
+        else:
+            backend.synchronize(stream)
+
+    if len(event_backends) != 1:
+        for backend in event_backends:
+            backend.synchronize(stream)
+        return None
+
+    backend = event_backends[0]
+    target_device = getattr(stream, "device", None) or gpu_tensors[0].device
+    pool = get_event_pool(backend.device_type, target_device)
+    base_key = sync_key if sync_key is not None else topic
+    retained = tuple(gpu_tensors)
+
+    def _wrap(sub_id: str, payload: Any) -> Any:
+        key = f"{base_key}\0{sub_id}"
+        if pool_lock is not None:
+            with pool_lock:
+                ev = pool.record(key, *retained, stream=stream)
+        else:
+            ev = pool.record(key, *retained, stream=stream)
+        return _GpuSyncEnvelope(payload=payload, event=ev)
+
+    return _wrap
 
 
 # =====================================================================
@@ -528,17 +784,50 @@ class IpcEventCuda:
         """Record the ready event on ``stream`` (or the producer's current CUDA stream)."""
         self.ready.record(stream)
 
-    def wait(self) -> None:
-        """Block until the producer's ready event has completed."""
-        self.ready.synchronize()
+    def wait(self, stream: cuda.Stream | None = None) -> None:
+        """Wait for the producer's ready event.
 
-    def clear(self) -> None:
-        """Signal that the consumer has finished reading the data."""
-        self.release.record()
+        If ``stream`` is ``None`` (default), blocks the host thread until GPU work
+        completes (``ready.synchronize()``). If ``stream`` is provided, enqueues a
+        non-blocking GPU-side wait on ``stream`` (``stream.wait_event(ready)``).
+        """
+        if stream is not None:
+            stream.wait_event(self.ready)
+        else:
+            self.ready.synchronize()
+
+    def wait_stream(self, stream: cuda.Stream | None = None) -> None:
+        """Enqueue a non-blocking GPU-side wait on ``stream`` (or current CUDA stream)."""
+        target = stream if stream is not None else cuda.current_stream()
+        target.wait_event(self.ready)
+
+    def clear(self, stream: cuda.Stream | None = None) -> None:
+        """Signal that the consumer has finished reading the data on ``stream`` (or current stream)."""
+        self.release.record(stream)
         if self._ack_view is not None:
             self._ack_view[self._slot_idx] = self._seq
         elif self._ack_seq is not None:
             self._ack_seq[0] = self._seq
+
+    def __enter__(self) -> "IpcEventCuda":
+        self.wait()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.clear()
+
+    @contextmanager
+    def consume(self, stream: cuda.Stream | None = None) -> Iterator["IpcEventCuda"]:
+        """Context manager for non-blocking GPU stream consumption.
+
+        Enqueues ``wait_stream(stream)`` on entry and ``clear(stream)`` on exit,
+        allowing full CPU/GPU pipelining without host stalls.
+        """
+        self.wait_stream(stream)
+        try:
+            yield self
+        finally:
+            self.clear(stream)
 
     def is_cleared(self) -> bool:
         """Return True once the consumer has called clear() for this generation and GPU work completed."""
@@ -587,9 +876,21 @@ class _IpcEventSlot:
         ack_view: memoryview | None = None,
         shm_name: str | None = None,
         slot_idx: int = 0,
+        device: Any = None,
     ) -> None:
-        self.produced_event = cuda.Event(interprocess=True)
-        self.consumed_event = cuda.Event(interprocess=True)
+        if device is not None:
+            with cuda.device(device):
+                self.produced_event = cuda.Event(interprocess=True)
+                self.consumed_event = cuda.Event(interprocess=True)
+                self.device_idx: int = cuda.current_device()
+                self.produced_handle: bytes = self.produced_event.ipc_handle()
+                self.consumed_handle: bytes = self.consumed_event.ipc_handle()
+        else:
+            self.produced_event = cuda.Event(interprocess=True)
+            self.consumed_event = cuda.Event(interprocess=True)
+            self.device_idx = cuda.current_device()
+            self.produced_handle = self.produced_event.ipc_handle()
+            self.consumed_handle = self.consumed_event.ipc_handle()
         self.ack_view = ack_view
         self.shm_name = shm_name
         self.slot_idx = slot_idx
@@ -597,9 +898,6 @@ class _IpcEventSlot:
             None if ack_view is not None else torch.zeros(1, dtype=torch.int64).share_memory_()
         )
         self.slot_uid: tuple[int, int] = (os.getpid(), next(_SLOT_ID_COUNTER))
-        self.device_idx: int = cuda.current_device()
-        self.produced_handle: bytes = self.produced_event.ipc_handle()
-        self.consumed_handle: bytes = self.consumed_event.ipc_handle()
         self.expected_seq: int = 0
         self.produced_at: float | None = None  # time.monotonic() of last use; None = never used
 
@@ -644,9 +942,10 @@ class IpcEventPoolManaged:
     `stale_after_s`, the pool reclaims it and logs a warning so a dead
     consumer cannot permanently wedge the pool.
     """
-    def __init__(self, size: int = 4, stale_after_s: float = 30.0):
+    def __init__(self, size: int = 4, stale_after_s: float = 30.0, *, device: Any = None):
         self.size = size
         self.stale_after_s = stale_after_s
+        self.device = device
         self._shm: SharedMemory | None = None
         self._ack_view: memoryview | None = None
         self._shm_finalizer: weakref.finalize | None = None
@@ -667,7 +966,7 @@ class IpcEventPoolManaged:
             shm_name = None
 
         self._slots: list[_IpcEventSlot] = [
-            _IpcEventSlot(ack_view=self._ack_view, shm_name=shm_name, slot_idx=i)
+            _IpcEventSlot(ack_view=self._ack_view, shm_name=shm_name, slot_idx=i, device=device)
             for i in range(size)
         ]
         self._rr_idx = 0

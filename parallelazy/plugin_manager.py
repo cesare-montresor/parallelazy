@@ -53,8 +53,11 @@ from parallelazy.plugin_rpc import (
     RequestTopicAnnounce,
 )
 from parallelazy.plugin_transport import (
+    KeyedIpcEventPool,
     _deliver_to_subscribers,
-    release_cuda_ipc,
+    _prepare_gpu_sync_wrapper,
+    get_device_ipc_backend,
+    release_device_ipc,
     sanitize_for_ipc,
     sanitize_for_ipc_with_info,
 )
@@ -107,6 +110,7 @@ class PluginManager:
         timeout_initialize: float = 30.0,
         timeout_debugger_attach: float | None = None,
         write_logs: bool = True,
+        auto_sync_gpu: bool = False,
     ):
         """
         Initialize plugin manager.
@@ -127,6 +131,8 @@ class PluginManager:
             raise TypeError("display_logs must be a bool")
         if not isinstance(write_logs, bool):
             raise TypeError("write_logs must be a bool")
+        if not isinstance(auto_sync_gpu, bool):
+            raise TypeError("auto_sync_gpu must be a bool")
         if isinstance(log_level, bool) or not isinstance(log_level, int):
             raise TypeError("log_level must be an integer logging level")
         if (
@@ -187,6 +193,9 @@ class PluginManager:
         self.timeout_initialize = timeout_initialize
         self.timeout_debugger_attach = timeout_debugger_attach
         self.write_logs = write_logs
+        self.auto_sync_gpu = auto_sync_gpu
+        self._auto_gpu_event_pools: dict[tuple[str, Any], KeyedIpcEventPool] = {}
+        self._auto_gpu_event_lock = threading.Lock()
         self._env_update_queue: WorkQueue = WorkQueue()
         self._env_dispatcher_stop = object()
         self._env_dispatcher = threading.Thread(
@@ -300,6 +309,7 @@ class PluginManager:
             ),
             write_logs=effective_write_logs,
             timeout_request=self.timeout_request,
+            auto_sync_gpu=self.auto_sync_gpu,
         )
 
 
@@ -795,7 +805,8 @@ class PluginManager:
         """Shut down the plugin manager and all plugins."""
         self.disable_monitoring()
         self.stop_all_plugins(parallel=parallel)
-        release_cuda_ipc()
+        self._drain_auto_gpu_event_pools()
+        release_device_ipc()
         with self._plugins_lock:
             plugin_ids = list(self._plugins.keys())
             exit_events = [
@@ -1146,13 +1157,83 @@ class PluginManager:
     # Service Management (Optional, for future extension)
     # ========================================================================
 
-    def topic_publish(self, topic: str, data: Any) -> int:
+    def _get_auto_gpu_event_pool(
+        self, device_type: str, device: Any = None
+    ) -> KeyedIpcEventPool:
+        pool_key = (device_type, getattr(device, "index", device))
+        with self._auto_gpu_event_lock:
+            pool = self._auto_gpu_event_pools.get(pool_key)
+            if pool is None:
+                backend = get_device_ipc_backend(device_type)
+
+                def _make_pool() -> Any:
+                    return backend.create_event_pool(
+                        size=8, stale_after_s=30.0, device=device
+                    )
+
+                pool = KeyedIpcEventPool(
+                    size=8,
+                    stale_after_s=30.0,
+                    pool_factory=_make_pool,
+                )
+                self._auto_gpu_event_pools[pool_key] = pool
+            return pool
+
+    def drain_gpu_sync(
+        self,
+        timeout: float = 30.0,
+        *,
+        synchronize: bool = False,
+    ) -> bool:
+        """Wait for all manager-side transparent GPU topic-sync pools to drain."""
+        pools = getattr(self, "_auto_gpu_event_pools", None)
+        if not pools:
+            return True
+        with self._auto_gpu_event_lock:
+            pool_items = list(pools.items())
+        deadline = time.monotonic() + max(0.0, timeout)
+        all_drained = True
+        synced_types: set[str] = set()
+        for (dev_type, _dev_idx), pool in pool_items:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not pool.drain(timeout=remaining, synchronize=False):
+                all_drained = False
+            if synchronize and dev_type not in synced_types:
+                synced_types.add(dev_type)
+                get_device_ipc_backend(dev_type).synchronize()
+        return all_drained
+
+    def _drain_auto_gpu_event_pools(self) -> None:
+        pools = getattr(self, "_auto_gpu_event_pools", None)
+        if not pools:
+            return
+        drain_timeout = min(getattr(self, "timeout_request", 5.0), 5.0)
+        try:
+            self.drain_gpu_sync(timeout=drain_timeout, synchronize=False)
+        except Exception as e:
+            self.logger.debug("Error draining auto GPU event pool: %s", e)
+        with self._auto_gpu_event_lock:
+            pools.clear()
+
+    def topic_publish(
+        self,
+        topic: str,
+        data: Any,
+        *,
+        sync_gpu: bool | None = None,
+        stream: Any = None,
+        sync_key: str | None = None,
+    ) -> int:
         """
         Publish data to a topic.
         
         Args:
             topic: Topic name
             data: Message data
+            sync_gpu: If True, transparently attach cross-process GPU synchronization
+                for non-CPU tensors. Defaults to ``self.auto_sync_gpu`` when None.
+            stream: Optional device stream on which to record readiness.
+            sync_key: Optional logical pool key (defaults to ``topic``).
         
         Returns:
             Number of subscribers that received the message
@@ -1165,8 +1246,26 @@ class PluginManager:
 
         data, has_tensor = sanitize_for_ipc_with_info(data, probe_cuda_ipc=False)
 
+        effective_sync = self.auto_sync_gpu if sync_gpu is None else sync_gpu
+        wrap_for_subscriber = None
+        if effective_sync and has_tensor:
+            wrap_for_subscriber = _prepare_gpu_sync_wrapper(
+                topic,
+                data,
+                has_tensor=has_tensor,
+                stream=stream,
+                sync_key=sync_key,
+                get_event_pool=self._get_auto_gpu_event_pool,
+                pool_lock=self._auto_gpu_event_lock,
+            )
+
         delivered, dead_ids = _deliver_to_subscribers(
-            topic, data, subscribers, self.logger, has_tensor=has_tensor
+            topic,
+            data,
+            subscribers,
+            self.logger,
+            has_tensor=has_tensor,
+            wrap_for_subscriber=wrap_for_subscriber,
         )
 
         if dead_ids:

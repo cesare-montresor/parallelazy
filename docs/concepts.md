@@ -160,9 +160,14 @@ subscriber is registered are not replayed.
 For slow consumers receiving high-frequency per-key topic updates, wrap
 processing in `KeyedCoalescingExecutor` for bounded-memory, latest-value-wins
 backpressure with at most one active task per key. For GPU producers publishing
-CUDA tensors across multiple logical keys, use `KeyedIpcEventPool` to manage
-per-key CUDA IPC event pools, retain in-flight tensor references until consumer
-acknowledgement (or slot reclamation), and drain all keys under a shared timeout.
+tensors across multiple logical keys (e.g., parallel-stream forward hooks),
+either pass `sync_gpu=True` (with optional `stream=` and `sync_key=`) to
+`topic_publish()` / enable `PluginManager(auto_sync_gpu=True)` for transparent
+callback-scoped GPU synchronization, or use `KeyedIpcEventPool` directly (with
+`with event.consume(stream=...):` on the consumer) when tensors need to outlive
+the subscriber callback. Device-specific IPC mechanics are isolated behind the
+`DeviceIpcBackend` registry (`CudaIpcBackend` for CUDA/ROCm, with automatic
+producer-sync fallback for non-CUDA accelerators).
 
 ## RPC
 

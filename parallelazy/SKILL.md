@@ -116,12 +116,14 @@ if __name__ == "__main__":
   - `self.plugin_stop(plugin_id) -> bool`
   - `self.plugin_unload(plugin_id) -> bool`
 
-## PyTorch & CUDA IPC
+## PyTorch & GPU/Device IPC
 
-- Plain Python values, nested containers, NumPy arrays, and PyTorch CPU/CUDA tensors can be sent over topics, env, and RPC.
+- Plain Python values, nested containers, NumPy arrays, and PyTorch CPU/GPU tensors can be sent over topics, env, and RPC.
 - `parallelazy` automatically sanitizes payloads via `sanitize_for_ipc()`, which clones tensors received over IPC or backed by CUDA graph pools before re-sharing.
 - If a plugin produces tensors from a CUDA graph or `torch.compile` graph pool and publishes/returns them, mark them with `mark_graph_output(tensor)` so IPC sanitization clones them safely before cross-process transfer.
-- For GPU producers publishing tensors on a dedicated `torch.cuda.Stream` across multiple keys (e.g., layers), use `KeyedIpcEventPool(size=8, stale_after_s=30.0)`: call `event = pools.record(key, tensor, stream=...)` (retaining tensor references per slot until consumer `event.clear()` or slot reclamation), attach `event` to the topic payload, and call `pools.drain(timeout=30.0, synchronize=True)` before shutting down.
+- **Transparent topic GPU sync (callback-scoped):** Pass `sync_gpu=True` (with optional `stream=hook_stream` and `sync_key=layer_id`) to `topic_publish()`, or set `PluginManager(..., auto_sync_gpu=True)`. Subscribers automatically wait on the GPU event via non-blocking `wait_stream()`, run the callback with the unwrapped payload, and call `clear()` in `finally:`. Call `self.drain_gpu_sync(timeout=30.0, synchronize=True)` to drain in-flight events before checkpointing or signaling completion. Non-CUDA backends without interprocess GPU events automatically fall back to producer-side `synchronize(stream)`. Payloads that already contain an explicit `IpcEvent` are not double-wrapped.
+- **Explicit GPU event pools (custom lifetime / async handoff):** Use `KeyedIpcEventPool(size=8, stale_after_s=30.0)`: call `event = pools.record(key, tensor, stream=...)`, attach `event` to the payload, consume on the subscriber via `with event.consume(stream=...):` (non-blocking stream wait + clear) or `with event:` (blocking host wait + clear), and call `pools.drain(timeout=30.0, synchronize=True)` before shutting down.
+- **Accelerator backends:** CUDA-specific logic lives in `CudaIpcBackend`; non-CUDA backends can be registered via `register_device_ipc_backend(backend)` and released via `release_device_ipc()`.
 
 ## Logging, Directories, and Monitoring
 
