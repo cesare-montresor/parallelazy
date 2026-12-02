@@ -33,7 +33,7 @@ Building multi-process Python pipelines—especially for ML, computer vision, an
 | 📡 | **Live Topic Pub/Sub** | Direct per-subscriber pipe-backed fan-out queues with strict pipe ownership, no external broker, and `KeyedCoalescingExecutor` for per-key latest-value-wins backpressure. |
 | 🌍 | **Shared Environment** | Manager-owned key/value store with FIFO `env_subscribe()` notifications, `None`-safe `env_get()`, and stop-aware `wait_for_env()` / `wait_for_env_all()` barriers. |
 | ⚡ | **Plugin-to-Plugin RPC** | Synchronous and async (`wait=False`) method calls between plugins, plus dynamic plugin orchestration from supervisor workers. |
-| 🔥 | **PyTorch & CUDA-Aware IPC** | Automatic recursive `sanitize_for_ipc()`, compiled/CUDA-graph output marking (`mark_graph_output()`), and managed CUDA event pools (`IpcEventPoolManaged`, `KeyedIpcEventPool`). |
+| 🔥 | **PyTorch & GPU-Aware IPC** | Automatic recursive `sanitize_for_ipc()`, compiled/CUDA-graph output marking (`mark_graph_output()`), managed event pools (`KeyedIpcEventPool`), transparent `sync_gpu=True` / `auto_sync_gpu=True`, and pluggable `DeviceIpcBackend`s. |
 | 📊 | **Read-Only Pipeline Monitor** | Inspect pending topic pipe bytes (`FIONREAD`), CPU/RAM usage (`psutil`), and NVIDIA GPU metrics (`nvidia-ml-py`) without reading payloads. |
 | 📝 | **Correlated Run Logging** | Manager and worker logs share a single run ID with configurable `work_dir`/`log_dir`, or silent `write_logs=False` for tests. |
 | 🐛 | **VS Code Spawn Debugging** | Auto-attach `debugpy` to spawned worker processes via the companion [parallelazy-vscode](https://marketplace.visualstudio.com/items?itemName=CesareMontresor.parallelazy-vscode) extension. |
@@ -66,7 +66,7 @@ flowchart LR
 
 ## Installation
 
-Requires **Python 3.11+**, **PyTorch**, and **NumPy**.
+Requires **Python 3.11+** and **PyTorch**.
 
 ```bash
 pip install parallelazy
@@ -83,7 +83,7 @@ For local development from source:
 ```bash
 git clone https://github.com/cesare-montresor/parallelazy.git
 cd parallelazy
-pip install -e ".[monitoring]"
+pip install -e ".[monitoring,dev]"
 ```
 
 ## Quick Start

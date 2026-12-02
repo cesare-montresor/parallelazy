@@ -282,7 +282,7 @@ for cross-process state.
 
 ## Data types
 
-`PluginStatus` and `ProcessStatus` are returned by status operations.
-`Request`, `Response`, `PendingRequest`, `Queue`, and `Channel` implement the
-internal pipe/RPC protocol and are primarily useful when extending the
-framework itself.
+`PluginStatus`, `ProcessStatus`, and `PendingRequest` are exported at top-level
+`parallelazy`. Internal wire/protocol types (`Request`, `Response`, `Queue`,
+`Channel`, `CommandType`, `PluginRPC`) live in `parallelazy.plugin_data` and
+`parallelazy.plugin_rpc` for custom framework extensions.
