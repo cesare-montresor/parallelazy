@@ -1,5 +1,5 @@
 ## Keeping this file current
-Last synced: a9b40180f1e2e515e62673fc7121624255160b85
+Last synced: a1a7a012627533c583e6c3a23271f83bdaf90675
 
 At the start of every session:
 1. Find commits since the last sync: `git log --oneline <Last synced hash>..HEAD`
@@ -99,7 +99,7 @@ At the end of every session:
 - Build distributions: `.venv/bin/python -m build` (verified).
 - Rebuild changelog: `./changelogs/changelog.sh` (`--check` verifies `CHANGELOG.md` is in sync).
 - Lint: `ruff check parallelazy tests` (configured in `pyproject.toml`).
-- Typecheck: `.venv/bin/mypy parallelazy` and `.venv/bin/pyright parallelazy` (PEP 561 `py.typed`, configured in `pyproject.toml`).
+- Typecheck: `.venv/bin/pyright parallelazy` (PEP 561 `py.typed`, configured in `pyproject.toml`).
 - Debug: select a `Debug Example: ...` configuration in `.vscode/launch.json`.
   Spawned-worker debugging also depends on the companion VS Code extension described in README.
 
