@@ -1,5 +1,5 @@
 ## Keeping this file current
-Last synced: a1a7a012627533c583e6c3a23271f83bdaf90675
+Last synced: 3720192
 
 At the start of every session:
 1. Find commits since the last sync: `git log --oneline <Last synced hash>..HEAD`
@@ -95,7 +95,7 @@ At the end of every session:
 
 ## Commands
 - Run example: `.venv/bin/python -m examples.example_quickstart` (verified).
-- Test: `.venv/bin/python -m unittest discover -s tests` (verified; 108 tests passed).
+- Test: `.venv/bin/python -m unittest discover -s tests` (verified; 120 tests passed).
 - Build distributions: `.venv/bin/python -m build` (verified).
 - Rebuild changelog: `./changelogs/changelog.sh` (`--check` verifies `CHANGELOG.md` is in sync).
 - Lint: `ruff check parallelazy tests` (configured in `pyproject.toml`).
@@ -105,6 +105,10 @@ At the end of every session:
 
 ## Conventions and gotchas
 - Tests use the standard-library `unittest` framework; CUDA IPC coverage skips without CUDA.
+- Never write recursive nested closures over payloads in transport code: the self-reference is a
+  reference cycle, and any tensor it collects stays alive (GPU memory included) until cyclic GC runs.
+- Event pools apply bounded backpressure (`max_wait_s`); with `sync_gpu` the wait must stay outside
+  `_AutoGpuSyncManager._lock`, which all topics of a process share.
 - Run example modules from the repository root so spawned workers can import them.
 - Use `with PluginManager() as manager:` or call `PluginManager.unload_all_plugins()` /
   `close()` in `finally` blocks to tear down workers, monitoring, and log handlers.
