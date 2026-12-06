@@ -258,8 +258,11 @@ for cross-process state.
   usage, and `active_count`, `pending_count`, `dropped_count` properties.
 - `KeyedIpcEventPool(size=8, stale_after_s=30.0)` manages per-key `IpcEventPoolManaged`
   instances with cached IPC event handles, shared-memory acknowledgements, and in-flight tensor
-  retention until consumer `event.clear()` (or slot reclamation). Exposes `acquire(key)`,
-  `record(key, *tensors, stream=None)`, `collect_cleared()`, `has_busy()`,
+  retention until consumer `event.clear()` (or slot reclamation). When every slot of a key is
+  unacknowledged, the producer waits up to the pool's `max_wait_s` (default 1.0 s, set on
+  `IpcEventPoolManaged`) for an ack before reusing a slot with a warning. Exposes
+  `acquire(key, *, max_wait_s=None)`, `wait_for_slot(key, timeout=None)`,
+  `record(key, *tensors, stream=None, max_wait_s=None)`, `collect_cleared()`, `has_busy()`,
   `drain(timeout=30.0, poll_s=0.005, *, synchronize=False)`, `inflight_count`, and `keys`.
 - `IpcEventCuda` (conforming to the `IpcEvent` protocol) supports `record(stream=None)`,
   `wait(stream=None)` (host-blocking when `stream=None`, non-blocking stream wait when `stream`

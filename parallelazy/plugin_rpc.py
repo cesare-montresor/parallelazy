@@ -246,7 +246,7 @@ class PluginRPC:
         try:
             self.channel.send(payload)
         except RuntimeError as e:
-            if not _is_ipc_republish_error(e):
+            if not _is_ipc_republish_error(e, payload):
                 raise
             self.channel.send(sanitize_fn(payload))
 

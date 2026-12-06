@@ -27,6 +27,8 @@ from torch.multiprocessing.reductions import reduce_tensor
 
 logger = logging.getLogger(__name__)
 
+_MISSING: Any = object()
+
 
 # =====================================================================
 # Backend-agnostic GPU / accelerator IPC registry.
@@ -214,9 +216,14 @@ def _is_ipc_received(t: torch.Tensor) -> bool:
         reduce_tensor(t)
         return False
     except RuntimeError as e:
-        if "received from another process" in str(e):
-            return True
-        raise
+        # A CUDA tensor that PyTorch refuses to share as-is is cloned into locally
+        # owned memory, whatever the wording of the error: the known re-export
+        # message is only logged when it changes, so a PyTorch release that rewords
+        # it cannot silently disable clone-on-failure. A clone that still cannot be
+        # shared (e.g. a non-leaf tensor requiring grad) fails later with its own error.
+        if not _matches_republish_message(e):
+            logger.debug("reduce_tensor refused a CUDA tensor (%s); cloning it", e)
+        return True
 
 
 def _module_needs_clone(module: nn.Module, *, probe_cuda_ipc: bool = True) -> bool:
@@ -396,8 +403,35 @@ def _sanitize_recursive(
     return obj
 
 
-def _is_ipc_republish_error(exc: BaseException) -> bool:
-    return isinstance(exc, RuntimeError) and "received from another process" in str(exc)
+_IPC_REPUBLISH_MARKERS: tuple[str, ...] = ("received from another process",)
+
+
+def _matches_republish_message(exc: BaseException) -> bool:
+    text = str(exc)
+    return any(marker in text for marker in _IPC_REPUBLISH_MARKERS)
+
+
+def _is_ipc_republish_error(exc: BaseException, payload: Any = _MISSING) -> bool:
+    """True if a failed send of ``payload`` should be retried once after sanitizing.
+
+    PyTorch raises a plain ``RuntimeError`` when a CUDA tensor that was itself
+    received over IPC is pickled again, so there is no exception type to test.
+    The known message is matched first; otherwise any ``RuntimeError`` raised while
+    sending a payload that holds non-CPU tensors is treated as a re-export failure.
+    The retry sends a sanitized (cloned) copy, and a genuinely different error
+    simply recurs on the retry and propagates.
+    """
+    if not isinstance(exc, RuntimeError):
+        return False
+    if _matches_republish_message(exc):
+        return True
+    if payload is _MISSING:
+        return False
+    _device_types, gpu_tensors, _has_event = _inspect_gpu_payload(payload)
+    if gpu_tensors:
+        logger.debug("Retrying send after sanitizing GPU payload: %s", exc)
+        return True
+    return False
 
 
 def sanitize_for_ipc_with_info(
@@ -471,7 +505,7 @@ def _deliver_to_subscribers(
                 try:
                     subscriber.queue.put(item)
                 except RuntimeError as e:
-                    if not sanitized_fallback and _is_ipc_republish_error(e):
+                    if not sanitized_fallback and _is_ipc_republish_error(e, data):
                         data = sanitize_for_ipc(data)
                         sanitized_fallback = True
                         if wrap_for_subscriber is not None and hasattr(
@@ -529,46 +563,46 @@ def _inspect_gpu_payload(obj: Any) -> tuple[set[str], list[torch.Tensor], bool]:
             return {obj.device.type}, [obj], False
         return set(), [], False
 
+    # Iterative walk on purpose: a recursive nested closure references itself through
+    # its own cell, forming a reference cycle that keeps ``gpu_tensors`` (and so the
+    # published GPU tensors) alive until the cyclic garbage collector happens to run.
     device_types: set[str] = set()
     gpu_tensors: list[torch.Tensor] = []
     has_event = False
     seen: set[int] = set()
-
-    def _walk(item: Any) -> None:
-        nonlocal has_event
+    stack: list[Any] = [obj]
+    while stack:
+        item = stack.pop()
         if item is None or isinstance(item, (bool, int, float, str, bytes, bytearray)):
-            return
+            continue
         if isinstance(item, IpcEventCuda):
             has_event = True
-            return
+            continue
         if isinstance(item, torch.Tensor):
             if item.device.type != "cpu":
                 device_types.add(item.device.type)
                 gpu_tensors.append(item)
-            return
+            continue
         if isinstance(item, nn.Module):
             for t in (*item.parameters(recurse=True), *item.buffers(recurse=True)):
                 if t.device.type != "cpu":
                     device_types.add(t.device.type)
                     gpu_tensors.append(t)
-            return
+            continue
         obj_id = id(item)
         if obj_id in seen:
-            return
+            continue
         seen.add(obj_id)
         if isinstance(item, dict):
-            for v in item.values():
-                _walk(v)
-        elif isinstance(item, (list, tuple, set, frozenset)):
-            for v in item:
-                _walk(v)
+            stack.extend(reversed(list(item.values())))
+        elif isinstance(item, (list, tuple)):
+            stack.extend(reversed(item))
+        elif isinstance(item, (set, frozenset)):
+            stack.extend(item)
         elif isinstance(item, IpcEvent):
             has_event = True
         elif dataclasses.is_dataclass(item) and not isinstance(item, type):
-            for f in dataclasses.fields(item):
-                _walk(getattr(item, f.name))
-
-    _walk(obj)
+            stack.extend(reversed([getattr(item, f.name) for f in dataclasses.fields(item)]))
     return device_types, gpu_tensors, has_event
 
 
@@ -593,8 +627,16 @@ class _GpuSyncWrapper:
 
     def __call__(self, sub_id: str, payload: Any) -> _GpuSyncEnvelope:
         key = f"{self._base_key}\0{sub_id}"
+        # Apply backpressure before taking the lock shared by every topic of this
+        # process, so a slow subscriber stalls only the publishes that target it.
+        # The wait is not repeated under the lock (max_wait_s=0.0).
+        wait_for_slot = getattr(self._pool, "wait_for_slot", None)
+        record_kwargs: dict[str, Any] = {}
+        if callable(wait_for_slot):
+            wait_for_slot(key)
+            record_kwargs["max_wait_s"] = 0.0
         with self._pool_lock or nullcontext():
-            ev = self._pool.record(key, *self._retained, stream=self._stream)
+            ev = self._pool.record(key, *self._retained, stream=self._stream, **record_kwargs)
         return _GpuSyncEnvelope(payload=payload, event=ev)
 
     def rebind_after_sanitize(
@@ -1104,14 +1146,32 @@ class IpcEventPoolManaged:
     A slot is safe to reuse once the consumer has acknowledged the current
     generation via `event.clear()` AND `consumed_event.query()` is True.
 
+    BACKPRESSURE: when every slot is unacknowledged, ``acquire()`` blocks the
+    producer for up to ``max_wait_s`` seconds until the consumer acknowledges a
+    slot, so a consumer that falls behind slows the producer down instead of
+    having its slots reused under it.
+
     FAILSAFE: if a consumer crashes, hangs, or skips calling `clear()`, each
     slot tracks `produced_at`. If a slot remains unacknowledged past
     `stale_after_s`, the pool reclaims it and logs a warning so a dead
-    consumer cannot permanently wedge the pool.
+    consumer cannot permanently wedge the pool. If no slot frees up within
+    ``max_wait_s`` (for example, two plugins whose callbacks publish to each
+    other), the pool reuses a slot round-robin and logs a warning rather than
+    blocking indefinitely.
     """
-    def __init__(self, size: int = 4, stale_after_s: float = 30.0, *, device: Any = None):
+    def __init__(
+        self,
+        size: int = 4,
+        stale_after_s: float = 30.0,
+        *,
+        device: Any = None,
+        max_wait_s: float = 1.0,
+    ):
+        if max_wait_s < 0.0:
+            raise ValueError(f"max_wait_s must be >= 0, got {max_wait_s}")
         self.size = size
         self.stale_after_s = stale_after_s
+        self.max_wait_s = max_wait_s
         self.device = device
         self._shm: SharedMemory | None = None
         self._ack_view: memoryview | None = None
@@ -1138,7 +1198,32 @@ class IpcEventPoolManaged:
         ]
         self._rr_idx = 0
 
-    def acquire(self, stream_id: str = "") -> IpcEventCuda:
+    def _slot_available(self, now: float) -> bool:
+        if any(slot.is_free() for slot in self._slots):
+            return True
+        oldest = min(self._slots, key=lambda s: s.produced_at or 0.0)
+        return now - (oldest.produced_at or 0.0) >= self.stale_after_s
+
+    def wait_for_free_slot(self, timeout: float | None = None) -> bool:
+        """Block until a slot is acknowledged (or stale) or ``timeout`` expires.
+
+        ``timeout`` defaults to ``max_wait_s``. Returns ``True`` if a slot can be
+        acquired without reusing an unacknowledged one.
+        """
+        budget = self.max_wait_s if timeout is None else max(0.0, timeout)
+        deadline = time.monotonic() + budget
+        delay = 5e-5
+        while True:
+            now = time.monotonic()
+            if self._slot_available(now):
+                return True
+            if now >= deadline:
+                return False
+            time.sleep(min(delay, deadline - now))
+            delay = min(delay * 2.0, 2e-3)
+
+    def acquire(self, stream_id: str = "", *, max_wait_s: float | None = None) -> IpcEventCuda:
+        self.wait_for_free_slot(max_wait_s)
         now = time.monotonic()
 
         # 1. Prefer a slot that has never been used or whose consumer has acked
@@ -1160,12 +1245,12 @@ class IpcEventPoolManaged:
             )
             return oldest.acquire(now)
 
-        # 3. Everything is busy within the staleness window: fall back to
-        # round-robin reuse so the producer never blocks or grows past `size`.
+        # 3. Still busy after waiting up to max_wait_s: fall back to round-robin
+        # reuse so the producer never blocks indefinitely or grows past `size`.
         logger.warning(
-            f"IPC event pool for {stream_id!r} exhausted (size={self.size}); "
-            f"reusing slot {self._rr_idx} without an ack. Consumer is "
-            f"falling behind."
+            f"IPC event pool for {stream_id!r} exhausted (size={self.size}) for "
+            f"{self.max_wait_s}s; reusing slot {self._rr_idx} without an ack. "
+            f"Consumer is falling behind."
         )
         slot = self._slots[self._rr_idx]
         self._rr_idx = (self._rr_idx + 1) % self.size
@@ -1228,23 +1313,42 @@ class KeyedIpcEventPool:
         # automatically drops superseded tensor references instead of leaking VRAM.
         self._inflight: dict[tuple[str, int], tuple[tuple[Any, ...], Any]] = {}
 
-    def acquire(self, key: str) -> IpcEventCuda:
-        """Return an available :class:`IpcEventCuda` for ``key``, creating its pool lazily."""
+    def acquire(self, key: str, *, max_wait_s: float | None = None) -> IpcEventCuda:
+        """Return an available :class:`IpcEventCuda` for ``key``, creating its pool lazily.
+
+        Blocks for up to ``max_wait_s`` (default: the pool's own setting) while
+        every slot of ``key`` is unacknowledged.
+        """
         pool = self._pools.get(key)
         if pool is None:
             pool = self._pool_factory()
             self._pools[key] = pool
+        if max_wait_s is not None and hasattr(pool, "wait_for_free_slot"):
+            return pool.acquire(key, max_wait_s=max_wait_s)
         return pool.acquire(key)
+
+    def wait_for_slot(self, key: str, timeout: float | None = None) -> bool:
+        """Block until ``key`` has a slot that can be acquired without reuse.
+
+        Returns ``True`` immediately for a key without a pool yet or for pools
+        that do not support waiting.
+        """
+        pool = self._pools.get(key)
+        wait = getattr(pool, "wait_for_free_slot", None)
+        if pool is None or not callable(wait):
+            return True
+        return bool(wait(timeout))
 
     def record(
         self,
         key: str,
         *tensors: Any,
         stream: cuda.Stream | None = None,
+        max_wait_s: float | None = None,
     ) -> IpcEventCuda:
         """Acquire a slot for ``key``, record its ready event, and retain ``tensors``
         until the consumer clears the event (or the slot is reclaimed)."""
-        event = self.acquire(key)
+        event = self.acquire(key, max_wait_s=max_wait_s)
         if stream is not None:
             event.record(stream)
         else:
