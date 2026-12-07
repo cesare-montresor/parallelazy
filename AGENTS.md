@@ -77,8 +77,10 @@ At the end of every session:
   if the first message matters. `KeyedCoalescingExecutor` provides fair, per-key
   latest-value-wins backpressure for slow consumers.
 - `sanitize_for_ipc()` recursively handles containers (copy-on-write with cycle detection)
-  and clones IPC-received or graph-pooled tensors before re-sharing; `mark_graph_output()`
-  marks compiled-graph outputs. `DeviceIpcBackend` / `CudaIpcBackend` abstract accelerator
+  and clones IPC-received or graph-pooled tensors before re-sharing; graph-pool tensors are
+  detected automatically (`gpu_lifetime._GraphPoolIndex`, hooks on `CUDAGraph.capture_end`/`reset`),
+  `mark_graph_output()` covers buffers allocated before capture. `gpu_lifetime` also holds
+  `GpuLease` (`topic_retain()`) and the `debug_gpu_lifetime` probe. `DeviceIpcBackend` / `CudaIpcBackend` abstract accelerator
   IPC, `KeyedIpcEventPool` manages per-key GPU IPC event pools with slot-bounded tensor
   retention and shared-deadline draining, and `topic_publish(..., sync_gpu=True)` /
   `PluginManager(auto_sync_gpu=True)` provide callback-scoped transparent topic GPU sync
@@ -95,7 +97,7 @@ At the end of every session:
 
 ## Commands
 - Run example: `.venv/bin/python -m examples.example_quickstart` (verified).
-- Test: `.venv/bin/python -m unittest discover -s tests` (verified; 120 tests passed).
+- Test: `.venv/bin/python -m unittest discover -s tests` (verified; 135 tests passed).
 - Build distributions: `.venv/bin/python -m build` (verified).
 - Rebuild changelog: `./changelogs/changelog.sh` (`--check` verifies `CHANGELOG.md` is in sync).
 - Lint: `ruff check parallelazy tests` (configured in `pyproject.toml`).
@@ -109,6 +111,9 @@ At the end of every session:
   reference cycle, and any tensor it collects stays alive (GPU memory included) until cyclic GC runs.
 - Event pools apply bounded backpressure (`max_wait_s`); with `sync_gpu` the wait must stay outside
   `_AutoGpuSyncManager._lock`, which all topics of a process share.
+  After one failed wait a key is marked stalled and its `sync_gpu` messages are dropped
+  (`SubscriberStalled`) until a slot is acked: never reuse a slot a lease may still hold.
+- Some tests build `PluginWorker` without `__init__`: guard new worker attributes with `getattr`.
 - Run example modules from the repository root so spawned workers can import them.
 - Use `with PluginManager() as manager:` or call `PluginManager.unload_all_plugins()` /
   `close()` in `finally` blocks to tear down workers, monitoring, and log handlers.
