@@ -32,7 +32,8 @@ console_format=None)` changes the formats for this plugin worker only.
 
 - `topic_subscribe(topic, callback) -> bool`
 - `topic_unsubscribe(topic) -> bool`
-- `topic_publish(topic, data) -> int` (returns the number of subscribers that received the payload)
+- `topic_publish(topic, data, *, sync_gpu=None, stream=None, sync_key=None, block=True) -> int` (returns the number of subscribers that received the payload). With `block=False` the payload is queued to a per-topic sender thread (bounded, in order) and the call returns the number of subscribers it was addressed to; the producer's current stream is pinned at call time, so later GPU work on that stream is not waited on. The caller must not modify the published tensors afterwards.
+- `topic_retain() -> GpuLease` (inside a `sync_gpu` topic callback) keeps the received message's tensors valid after the callback returns, until `lease.release(stream=None)`; outside such a callback it returns an already released no-op lease.
 - `topic_list(plugin_id=None) -> list[str]` (sorted list of all known topics, or topics published by `plugin_id`)
 - `env_set(name, value, wait=True) -> bool`
 - `env_get(name=None, default=None)` (distinguishes stored `None` from unset keys)
@@ -255,12 +256,18 @@ for cross-process state.
   runs `handler(key, payload)` in a thread pool with at most one active task per key
   and latest-value-wins coalescing for superseded payloads. Supports `submit(key, payload) -> bool`,
   `drain(timeout=None) -> bool`, `shutdown(wait=True, cancel_pending=False)`, context-manager
-  usage, and `active_count`, `pending_count`, `dropped_count` properties.
+  usage, and `active_count`, `pending_count`, `dropped_count` properties. `submit(key, payload, *, release=None)`
+  calls `release()` exactly once per payload: after the handler, when the payload is superseded, when it is
+  cancelled by `shutdown(cancel_pending=True)`, or when `submit` raises. Pass `release=self.topic_retain().release`
+  to coalesce `sync_gpu` messages without copying their tensors.
 - `KeyedIpcEventPool(size=8, stale_after_s=30.0)` manages per-key `IpcEventPoolManaged`
   instances with cached IPC event handles, shared-memory acknowledgements, and in-flight tensor
   retention until consumer `event.clear()` (or slot reclamation). When every slot of a key is
   unacknowledged, the producer waits up to the pool's `max_wait_s` (default 1.0 s, set on
-  `IpcEventPoolManaged`) for an ack before reusing a slot with a warning. Exposes
+  `IpcEventPoolManaged`) for an ack. If none arrives, the key is marked stalled: `sync_gpu` topic
+  publishes then drop that subscriber's messages (logged once, without further waiting) until it
+  acknowledges a slot, so a hung subscriber neither stalls the producer nor has in-use slots overwritten.
+  `is_stalled(key)` reports the state. Exposes
   `acquire(key, *, max_wait_s=None)`, `wait_for_slot(key, timeout=None)`,
   `record(key, *tensors, stream=None, max_wait_s=None)`, `collect_cleared()`, `has_busy()`,
   `drain(timeout=30.0, poll_s=0.005, *, synchronize=False)`, `inflight_count`, and `keys`.
@@ -275,10 +282,16 @@ for cross-process state.
   multi-device payloads or non-CUDA accelerators without interprocess GPU events). Payloads already carrying
   an explicit `IpcEvent` are not double-wrapped. Call `drain_gpu_sync(timeout=30.0, *, synchronize=False) -> bool`
   on a `Plugin` or `PluginManager` to explicitly drain in-flight auto-sync events before
-  checkpointing or signaling completion. **Lifetime caveat:** `_topic_listener` calls `clear()` in `finally:`
-  as soon as the topic callback returns — if a subscriber hands a received GPU tensor off to a background
-  thread or `KeyedCoalescingExecutor`, it must `.clone()` inside the callback or use an explicit
-  `KeyedIpcEventPool` + `with event.consume():` inside the worker handler.
+  checkpointing or signaling completion. **Lifetime:** a message's tensors stay valid until its callback
+  returns. To use them later (a background thread, `KeyedCoalescingExecutor`), call `self.topic_retain()`
+  inside the callback and release the lease when done, or `.clone()` them. Set `debug_gpu_lifetime=True`
+  (`PluginManager` / `ManagerOptions`) or `PARALLELAZY_DEBUG_GPU_LIFETIME=1` to warn (once per topic) when a
+  received tensor is still referenced after a callback that did not retain its message.
+- CUDA-graph outputs: tensors allocated while a CUDA graph is captured live in a private pool that the next
+  replay overwrites, so they are cloned before crossing a process boundary. Detection is automatic for outputs
+  allocated during capture (`is_graph_pool_tensor(t)`; disable with `set_graph_pool_detection(False)` or
+  `PARALLELAZY_NO_GRAPH_DETECTION=1`). A buffer allocated before capture and written in place by the graph is
+  not detected: tag it with `mark_graph_output(t)`.
 - Backend registry: `DeviceIpcBackend`, `CudaIpcBackend`, `register_device_ipc_backend(backend)`,
   `get_device_ipc_backend(device_type)`, and `release_device_ipc()` (`release_cuda_ipc()` remains
   as a backwards-compatible alias).

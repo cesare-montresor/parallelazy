@@ -11,6 +11,7 @@ import gc
 import importlib
 import logging
 import os
+import queue as _queue_mod
 import selectors
 import sys
 import threading
@@ -21,6 +22,12 @@ from multiprocessing.sharedctypes import Synchronized
 from multiprocessing.synchronize import Event
 from typing import Any, Literal, overload
 
+from parallelazy.gpu_lifetime import (
+    LifetimeProbe,
+    begin_delivery,
+    end_delivery,
+    env_flag,
+)
 from parallelazy.plugin import Plugin, PluginDescriptor, PluginState
 from parallelazy.plugin_data import (
     _TOPIC_SHUTDOWN_SENTINEL,
@@ -60,12 +67,55 @@ from parallelazy.plugin_transport import (
     _AutoGpuSyncManager,
     _deliver_to_subscribers,
     _GpuSyncEnvelope,
+    _inspect_gpu_payload,
     release_device_ipc,
     sanitize_for_ipc_with_info,
 )
 from parallelazy.utils import init_debugger, is_debugging_enabled
 
 logger = logging.getLogger(__name__)
+
+_SENDER_QUEUE_SIZE = 64
+
+
+class _TopicSender:
+    """Background sender for non-blocking publishes: one thread and one bounded queue per topic.
+
+    Ordering per topic is preserved. When the queue is full, ``put`` blocks, so a
+    publisher that outruns its subscribers is still back-pressured.
+    """
+
+    _STOP = object()
+
+    def __init__(self, topic: str, deliver: Callable[..., Any]) -> None:
+        self.topic = topic
+        self._deliver = deliver
+        self._queue: _queue_mod.Queue = _queue_mod.Queue(maxsize=_SENDER_QUEUE_SIZE)
+        self._thread = threading.Thread(
+            target=self._run, name=f"parallelazy-send:{topic}", daemon=True
+        )
+        self._thread.start()
+
+    def put(self, item: tuple[Any, ...]) -> None:
+        self._queue.put(item)
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is self._STOP:
+                return
+            try:
+                self._deliver(*item)
+            except Exception:
+                logger.exception("Non-blocking publish on topic '%s' failed", self.topic)
+            finally:
+                item = None
+
+    def close(self, timeout: float) -> bool:
+        """Deliver everything queued, then stop; True if the thread finished in time."""
+        self._queue.put(self._STOP)
+        self._thread.join(timeout=timeout)
+        return not self._thread.is_alive()
 
 
 def _set_startup_phase(
@@ -204,7 +254,14 @@ class PluginWorker:
         self.log_dir = runtime_settings.log_dir
         self.timeout_request = getattr(runtime_settings, "timeout_request", 5.0)
         self._auto_sync_gpu = bool(getattr(runtime_settings, "auto_sync_gpu", False))
+        self._debug_gpu_lifetime = bool(
+            getattr(runtime_settings, "debug_gpu_lifetime", False)
+        ) or env_flag("PARALLELAZY_DEBUG_GPU_LIFETIME")
+        self._lifetime_warned: set[str] = set()
+        self.lifetime_violations = 0
         self._gpu_sync = _AutoGpuSyncManager()
+        self._topic_senders: dict[str, _TopicSender] = {}
+        self._topic_senders_lock = threading.Lock()
         self._is_running = False
         self._initialized: Event = initialized
         self._stopped: Event | None = stopped
@@ -386,6 +443,7 @@ class PluginWorker:
             logger.error(f"Failed to stop plugin: {e}", exc_info=True)
             self._record_error(e, source="on_stop")
 
+        self._close_topic_senders(timeout=min(self.timeout_request, 5.0))
         self._gpu_sync.drain_and_clear(
             timeout=min(self.timeout_request, 5.0),
             log=logger,
@@ -528,6 +586,7 @@ class PluginWorker:
     def shutdown(self) -> None:
         """Clean up resources after lifecycle hooks and accepted RPCs complete."""
         logger.info("Worker shutting down")
+        self._close_topic_senders(timeout=min(self.timeout_request, 5.0))
         self._is_running = False
         if self.plugin is not None:
             self.plugin._is_running = False
@@ -1197,6 +1256,7 @@ class PluginWorker:
         sync_gpu: bool | None = None,
         stream: Any = None,
         sync_key: str | None = None,
+        block: bool = True,
     ) -> int:
         if topic not in self.topic_published:
             if not self.topic_announce(topic):
@@ -1225,6 +1285,46 @@ class PluginWorker:
             else None
         )
 
+        if not block:
+            # Events are recorded later, on the sender thread: pin them to the stream
+            # that is current here, so they order after the work that produced data.
+            if wrap_for_subscriber is not None:
+                wrap_for_subscriber.pin_current_stream()
+            self._topic_sender(topic).put((topic, data, subscribers, has_tensor, wrap_for_subscriber))
+            return len(subscribers)
+
+        return self._deliver_and_evict(topic, data, subscribers, has_tensor, wrap_for_subscriber)
+
+    def _topic_sender(self, topic: str) -> _TopicSender:
+        if not hasattr(self, "_topic_senders_lock"):
+            self._topic_senders_lock = threading.Lock()
+            self._topic_senders = {}
+        with self._topic_senders_lock:
+            sender = self._topic_senders.get(topic)
+            if sender is None:
+                sender = _TopicSender(topic, self._deliver_and_evict)
+                self._topic_senders[topic] = sender
+            return sender
+
+    def _close_topic_senders(self, timeout: float) -> None:
+        if not hasattr(self, "_topic_senders_lock"):
+            return
+        with self._topic_senders_lock:
+            senders = list(self._topic_senders.values())
+            self._topic_senders.clear()
+        deadline = time.monotonic() + max(0.0, timeout)
+        for sender in senders:
+            if not sender.close(timeout=max(0.0, deadline - time.monotonic())):
+                logger.warning("Sender thread for topic '%s' did not finish in time", sender.topic)
+
+    def _deliver_and_evict(
+        self,
+        topic: str,
+        data: Any,
+        subscribers: Any,
+        has_tensor: bool,
+        wrap_for_subscriber: Any,
+    ) -> int:
         delivered, dead_ids = _deliver_to_subscribers(
             topic,
             data,
@@ -1421,11 +1521,26 @@ class PluginWorker:
                     if isinstance(data, _GpuSyncEnvelope):
                         sync_event = data.event
                         payload = data.payload
+                        data = None
                         sync_event.wait_stream()
+                        probe = (
+                            LifetimeProbe(_inspect_gpu_payload(payload)[1])
+                            if getattr(self, "_debug_gpu_lifetime", False)
+                            else None
+                        )
+                        delivery = begin_delivery(sync_event, topic)
+                        completed = False
                         try:
                             self._invoke_callback(registered.callback, payload)
+                            completed = True
                         finally:
-                            sync_event.clear()
+                            end_delivery()
+                            payload = None
+                            if delivery.lease is None:
+                                sync_event.clear()
+                                if probe is not None and completed:
+                                    self._check_lifetime(probe, topic)
+                            sync_event = delivery = probe = None
                     else:
                         self._invoke_callback(registered.callback, data)
                 except Exception as e:
@@ -1442,6 +1557,25 @@ class PluginWorker:
             if selector is not None:
                 selector.close()
     
+    def _check_lifetime(self, probe: LifetimeProbe, topic: str) -> None:
+        """Debug mode: warn when received tensors outlive a callback that released them."""
+        leaked = probe.leaked()
+        if not leaked:
+            return
+        self.lifetime_violations = getattr(self, "lifetime_violations", 0) + 1
+        warned = self.__dict__.setdefault("_lifetime_warned", set())
+        if topic in warned:
+            return
+        warned.add(topic)
+        logger.warning(
+            "Topic '%s': %d received GPU tensor(s) are still referenced after the callback "
+            "returned, but the sync_gpu message was released, so the producer may overwrite "
+            "them. Clone them inside the callback, or hold the message with "
+            "self.topic_retain() and release the lease when done. (Reported once per topic.)",
+            topic,
+            leaked,
+        )
+
     def _respond_topic_subscribe(self, rpc: PluginRPC, req: RequestTopicSubscribe) -> bool:
         """Handle topic subscribe request."""
         plugin_id = req.sender

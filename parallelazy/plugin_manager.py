@@ -119,6 +119,7 @@ class PluginManager:
         timeout_debugger_attach: float | None = None,
         write_logs: bool = True,
         auto_sync_gpu: bool = False,
+        debug_gpu_lifetime: bool = False,
     ):
         """
         Initialize plugin manager.
@@ -134,6 +135,10 @@ class PluginManager:
             log_dir: Log directory, relative to work_dir unless absolute
             log_level: Default logging level for the manager and plugins
             display_logs: Whether to also emit logs to the terminal
+            auto_sync_gpu: Default for ``topic_publish(sync_gpu=None)`` in all plugins
+            debug_gpu_lifetime: Warn when a received ``sync_gpu`` tensor is still
+                referenced after its callback released the message (also enabled by
+                ``PARALLELAZY_DEBUG_GPU_LIFETIME=1``); costs a payload walk per message
         """
         if not isinstance(display_logs, bool):
             raise TypeError("display_logs must be a bool")
@@ -141,6 +146,8 @@ class PluginManager:
             raise TypeError("write_logs must be a bool")
         if not isinstance(auto_sync_gpu, bool):
             raise TypeError("auto_sync_gpu must be a bool")
+        if not isinstance(debug_gpu_lifetime, bool):
+            raise TypeError("debug_gpu_lifetime must be a bool")
         if isinstance(log_level, bool) or not isinstance(log_level, int):
             raise TypeError("log_level must be an integer logging level")
         _validate_positive_number("timeout_initialize", timeout_initialize)
@@ -189,6 +196,7 @@ class PluginManager:
         self.timeout_debugger_attach = timeout_debugger_attach
         self.write_logs = write_logs
         self.auto_sync_gpu = auto_sync_gpu
+        self.debug_gpu_lifetime = debug_gpu_lifetime
         self._gpu_sync = _AutoGpuSyncManager()
         self._env_update_queue: WorkQueue = WorkQueue()
         self._env_dispatcher_stop = object()
@@ -304,6 +312,7 @@ class PluginManager:
             write_logs=effective_write_logs,
             timeout_request=self.timeout_request,
             auto_sync_gpu=self.auto_sync_gpu,
+            debug_gpu_lifetime=self.debug_gpu_lifetime,
         )
 
 

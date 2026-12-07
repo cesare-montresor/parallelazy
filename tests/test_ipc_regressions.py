@@ -169,6 +169,24 @@ class EventPoolBackpressureTests(unittest.TestCase):
         torch.cuda.synchronize()
         self.assertTrue(keyed.wait_for_slot("k", timeout=1.0))
 
+    def test_keyed_pool_marks_stalled_key_and_checks_once_until_freed(self):
+        keyed = KeyedIpcEventPool(
+            size=1,
+            pool_factory=lambda: IpcEventPoolManaged(size=1, stale_after_s=30.0, max_wait_s=0.2),
+        )
+        ev = keyed.record("k", torch.ones(4, device="cuda"))
+        t0 = time.monotonic()
+        self.assertFalse(keyed.wait_for_slot("k"))  # waits max_wait_s once
+        self.assertGreaterEqual(time.monotonic() - t0, 0.2)
+        self.assertTrue(keyed.is_stalled("k"))
+        t1 = time.monotonic()
+        self.assertFalse(keyed.wait_for_slot("k", timeout=5.0))  # stalled: checks once
+        self.assertLess(time.monotonic() - t1, 0.1)
+        ev.clear()
+        torch.cuda.synchronize()
+        self.assertTrue(keyed.wait_for_slot("k"))
+        self.assertFalse(keyed.is_stalled("k"))
+
     def test_invalid_max_wait(self):
         with self.assertRaises(ValueError):
             IpcEventPoolManaged(size=1, max_wait_s=-1.0)

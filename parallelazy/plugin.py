@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 from parallelazy.utils import camel_to_kebab
 
 if TYPE_CHECKING:
+    from parallelazy.gpu_lifetime import GpuLease
     from parallelazy.plugin_data import PendingRequest
     from parallelazy.plugin_worker import PluginWorker
 
@@ -242,6 +243,7 @@ class Plugin:
         sync_gpu: bool | None = None,
         stream: Any = None,
         sync_key: str | None = None,
+        block: bool = True,
     ) -> int:
         """Publish data to a topic. Returns the number of subscribers that received the message.
 
@@ -256,6 +258,12 @@ class Plugin:
                 forward hook) on which to record readiness when ``sync_gpu`` is active.
             sync_key: Optional logical pool key (e.g. a layer ID) for per-key event pool
                 isolation when ``sync_gpu`` is active. Defaults to ``topic``.
+            block: If ``False``, hand the message to a per-topic sender thread and return
+                at once (with the number of subscribers it was queued for), instead of
+                writing to every subscriber's pipe before returning. Messages of one topic
+                keep their order; the queue is bounded, so a publisher that outruns its
+                subscribers still blocks eventually. Do not modify ``data`` after a
+                non-blocking publish.
         """
         return self._worker.topic_publish(
             topic,
@@ -263,7 +271,22 @@ class Plugin:
             sync_gpu=sync_gpu,
             stream=stream,
             sync_key=sync_key,
+            block=block,
         )
+
+    def topic_retain(self) -> "GpuLease":
+        """Keep the ``sync_gpu`` message being handled valid after this callback returns.
+
+        Call it inside a topic callback before handing the payload to another thread
+        (e.g. ``executor.submit(key, payload, release=self.topic_retain().release)``),
+        and release the lease once the last GPU work that reads the tensors has been
+        enqueued. Without a lease, a ``sync_gpu`` payload is valid only until the
+        callback returns. For messages without GPU synchronization the returned lease
+        is a no-op.
+        """
+        from parallelazy.gpu_lifetime import retain_current_delivery
+
+        return retain_current_delivery()
 
     def drain_gpu_sync(
         self,

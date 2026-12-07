@@ -21,6 +21,11 @@ from parallelazy.__main__ import (
 )
 from parallelazy.concurrency import KeyedCoalescingExecutor
 from parallelazy.environment_manager import EnvironmentManager
+from parallelazy.gpu_lifetime import (
+    GpuLease,
+    is_graph_pool_tensor,
+    set_graph_pool_detection,
+)
 from parallelazy.plugin import Plugin, PluginDescriptor, PluginState
 from parallelazy.plugin_data import (
     ManagerOptions,
@@ -68,6 +73,9 @@ __all__ = [
     "PluginManager",
     "PluginWorker",
     "KeyedCoalescingExecutor",
+    "GpuLease",
+    "is_graph_pool_tensor",
+    "set_graph_pool_detection",
     "CudaIpcBackend",
     "DeviceIpcBackend",
     "IpcEvent",

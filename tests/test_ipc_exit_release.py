@@ -9,12 +9,14 @@ released" (stderr of the producer process).
 from __future__ import annotations
 
 import atexit
+import os
+import sys
 import tempfile
 import threading
 import time
+import unittest
 from typing import Any
 
-import pytest
 import torch
 
 from parallelazy import Plugin
@@ -53,17 +55,33 @@ class _CudaKeeperPlugin(Plugin):
         self.wait_for_stop()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-def test_consumer_releases_shared_cuda_tensor_before_producer_exits(capfd: pytest.CaptureFixture[str]) -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        with make_manager(tmpdir, timeout_start=15.0) as manager:
-            keeper = _CudaKeeperPlugin.Descriptor("1.0.0", "tests", name="keeper", options={"topic": "t"})
-            producer = _CudaProducerPlugin.Descriptor("1.0.0", "tests", name="producer")
-            assert manager.load_plugins([keeper, producer]) == {"keeper": True, "producer": True}
-            assert manager.start_plugin("keeper")
-            assert manager.start_plugin("producer")
-            assert manager.plugin_call("producer", "publish", "t") == 1
-            wait_until(lambda: manager.plugin_call("keeper", "received"), timeout=10.0)
-        time.sleep(1.5)  # let the late consumer finish exiting
-    err = capfd.readouterr().err
-    assert PRODUCER_WARNING not in err, err
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+class TestConsumerReleasesBeforeProducerExits(unittest.TestCase):
+    def test_consumer_releases_shared_cuda_tensor_before_producer_exits(self) -> None:
+        # Capture stderr at the file-descriptor level: the spawned plugin processes inherit fd 2.
+        with tempfile.TemporaryFile() as captured:
+            sys.stderr.flush()
+            saved = os.dup(2)
+            os.dup2(captured.fileno(), 2)
+            try:
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    with make_manager(tmpdir, timeout_start=15.0) as manager:
+                        keeper = _CudaKeeperPlugin.Descriptor("1.0.0", "tests", name="keeper", options={"topic": "t"})
+                        producer = _CudaProducerPlugin.Descriptor("1.0.0", "tests", name="producer")
+                        self.assertEqual(manager.load_plugins([keeper, producer]), {"keeper": True, "producer": True})
+                        self.assertTrue(manager.start_plugin("keeper"))
+                        self.assertTrue(manager.start_plugin("producer"))
+                        self.assertEqual(manager.plugin_call("producer", "publish", "t"), 1)
+                        wait_until(lambda: manager.plugin_call("keeper", "received"), timeout=10.0)
+                    time.sleep(1.5)  # let the late consumer finish exiting
+            finally:
+                sys.stderr.flush()
+                os.dup2(saved, 2)
+                os.close(saved)
+            captured.seek(0)
+            err = captured.read().decode(errors="replace")
+        self.assertNotIn(PRODUCER_WARNING, err, err)
+
+
+if __name__ == "__main__":
+    unittest.main()

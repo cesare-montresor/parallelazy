@@ -25,7 +25,11 @@ import torch.nn as nn
 from torch import cuda
 from torch.multiprocessing.reductions import reduce_tensor
 
+from .gpu_lifetime import install_graph_hooks, is_graph_pool_tensor
+
 logger = logging.getLogger(__name__)
+
+install_graph_hooks()
 
 _MISSING: Any = object()
 
@@ -190,8 +194,12 @@ def release_cuda_ipc() -> None:
 
 
 def mark_graph_output(t: torch.Tensor) -> torch.Tensor:
-    """Call this immediately after a reduce-overhead compiled fn returns.
-    PT2 compiled graphs sometimes pool memory in ways that shouldn't cross IPC."""
+    """Tag ``t`` as a CUDA-graph output so it is cloned before crossing a process boundary.
+
+    Tensors allocated from a CUDA-graph private pool in this process are detected
+    automatically (see ``gpu_lifetime.is_graph_pool_tensor``); the tag remains for
+    memory the detector cannot see, e.g. graphs captured by native extensions, or when
+    detection is disabled with ``PARALLELAZY_NO_GRAPH_DETECTION=1``."""
     if isinstance(t, torch.Tensor):
         t._from_graph_pool = True  # type: ignore[attr-defined]
     return t
@@ -206,7 +214,7 @@ def _is_ipc_received(t: torch.Tensor) -> bool:
     opened via IPC handles, so for CUDA tensors we probe via `reduce_tensor(t)`
     (CPU and graph-pooled tensors take the fast path above).
     """
-    if getattr(t, "_from_graph_pool", False):
+    if is_graph_pool_tensor(t):
         return True
 
     if not t.is_cuda:
@@ -233,7 +241,7 @@ def _module_needs_clone(module: nn.Module, *, probe_cuda_ipc: bool = True) -> bo
             for t in (*module.parameters(recurse=True), *module.buffers(recurse=True))
         )
     return any(
-        getattr(t, "_from_graph_pool", False)
+        is_graph_pool_tensor(t)
         for t in (*module.parameters(recurse=True), *module.buffers(recurse=True))
     )
 
@@ -289,7 +297,7 @@ def _sanitize_recursive(
         needs_clone = (
             _is_ipc_received(obj)
             if probe_cuda_ipc
-            else getattr(obj, "_from_graph_pool", False)
+            else is_graph_pool_tensor(obj)
         )
         return obj.clone() if needs_clone else obj
 
@@ -441,7 +449,7 @@ def sanitize_for_ipc_with_info(
     Like `sanitize_for_ipc(obj)`, but returns `(sanitized_obj, has_tensor)` in a
     single traversal so callers can avoid a second walk to detect tensors.
 
-    When `probe_cuda_ipc=False`, compiled-graph outputs (`_from_graph_pool`) are
+    When `probe_cuda_ipc=False`, CUDA-graph outputs (tagged or detected) are
     still cloned eagerly, while IPC-received CUDA tensors are left to be caught
     lazily on pickling to avoid a redundant `reduce_tensor()` call on locally
     owned CUDA tensors.
@@ -452,7 +460,7 @@ def sanitize_for_ipc_with_info(
         needs_clone = (
             _is_ipc_received(obj)
             if probe_cuda_ipc
-            else getattr(obj, "_from_graph_pool", False)
+            else is_graph_pool_tensor(obj)
         )
         return (obj.clone() if needs_clone else obj), True
     has_tensor = [False]
@@ -475,6 +483,20 @@ def sanitize_for_ipc(obj: Any) -> Any:
     if isinstance(obj, torch.Tensor):
         return obj.clone() if _is_ipc_received(obj) else obj
     return _sanitize_recursive(obj, {}, [False], True)
+
+
+class SubscriberStalled(Exception):
+    """A ``sync_gpu`` subscriber still holds all its event slots after the bounded wait.
+
+    The message is not delivered to that subscriber (it is not reused unsafely and the
+    publisher is not blocked again); delivery resumes once the subscriber frees a slot.
+    """
+
+    def __init__(self, sub_id: str, key: str, first: bool) -> None:
+        super().__init__(f"subscriber {sub_id!r} stalled on {key!r}")
+        self.sub_id = sub_id
+        self.key = key
+        self.first = first  # first message dropped in this stall episode
 
 
 def _deliver_to_subscribers(
@@ -533,6 +555,13 @@ def _deliver_to_subscribers(
             ):
                 wrap_for_subscriber.drop_subscriber(sub_id, all_keys=True)
             subscriber.close()
+        except SubscriberStalled as e:
+            (log.warning if e.first else log.debug)(
+                "Subscriber '%s' on topic '%s' still holds all its GPU event slots after the "
+                "bounded wait; dropping messages for it until it frees a slot",
+                sub_id,
+                topic,
+            )
         except Exception as e:
             if wrap_for_subscriber is not None and hasattr(
                 wrap_for_subscriber, "drop_subscriber"
@@ -633,11 +662,22 @@ class _GpuSyncWrapper:
         wait_for_slot = getattr(self._pool, "wait_for_slot", None)
         record_kwargs: dict[str, Any] = {}
         if callable(wait_for_slot):
-            wait_for_slot(key)
+            is_stalled = getattr(self._pool, "is_stalled", None)
+            was_stalled = bool(is_stalled(key)) if callable(is_stalled) else False
+            if not wait_for_slot(key):
+                # Never reuse a slot the subscriber may still be reading: drop instead.
+                raise SubscriberStalled(sub_id, key, first=not was_stalled)
             record_kwargs["max_wait_s"] = 0.0
         with self._pool_lock or nullcontext():
             ev = self._pool.record(key, *self._retained, stream=self._stream, **record_kwargs)
         return _GpuSyncEnvelope(payload=payload, event=ev)
+
+    def pin_current_stream(self) -> None:
+        """Record future events on the caller's current stream (for deferred delivery)."""
+        if self._stream is None and self._retained:
+            device = self._retained[0].device
+            if device.type == "cuda":
+                self._stream = cuda.current_stream(device)
 
     def rebind_after_sanitize(
         self, sub_id: str, prev_item: Any, new_payload: Any
@@ -999,12 +1039,20 @@ class IpcEventCuda:
             )
         return (
             IpcEventCuda,
-            (self.ready, self.release, self._ack_seq, self._seq),
+            (self.ready, self.release, self._ack_seq, self._seq, None, 0, None, self._device_idx),
         )
 
+    def _own_stream(self) -> cuda.Stream:
+        """Current stream of the event's device (the tensor's device), whatever the thread's device."""
+        return cuda.current_stream(self._device_idx)
+
     def record(self, stream: cuda.Stream | None = None) -> None:
-        """Record the ready event on ``stream`` (or the producer's current CUDA stream)."""
-        self.ready.record(stream)
+        """Record the ready event on ``stream`` (or the current stream of the event's device).
+
+        The event lives on the tensor's device, which need not be the thread's current
+        device (e.g. publishing a ``cuda:1`` tensor from a thread on ``cuda:0``).
+        """
+        self.ready.record(stream if stream is not None else self._own_stream())
 
     def wait(self, stream: cuda.Stream | None = None) -> None:
         """Wait for the producer's ready event.
@@ -1019,12 +1067,26 @@ class IpcEventCuda:
             self.ready.synchronize()
 
     def wait_stream(self, stream: cuda.Stream | None = None) -> None:
-        """Enqueue a non-blocking GPU-side wait on ``stream`` (or current CUDA stream)."""
-        target = stream if stream is not None else cuda.current_stream()
-        target.wait_event(self.ready)
+        """Enqueue a non-blocking GPU-side wait on ``stream``.
+
+        Without ``stream``, waits on the current stream of the event's device (the tensor's
+        device). Work on another device is ordered by PyTorch itself: a cross-device copy
+        runs after the source device's current stream. The shared event is never waited on
+        from another device's stream, which can hang without peer access.
+        """
+        (stream if stream is not None else self._own_stream()).wait_event(self.ready)
 
     def clear(self, stream: cuda.Stream | None = None) -> None:
-        """Signal that the consumer has finished reading the data on ``stream`` (or current stream)."""
+        """Signal that the consumer has finished reading the data on ``stream``.
+
+        Without ``stream``, records on the current stream of the event's device, after the
+        thread's current stream when that is on another device.
+        """
+        if stream is None:
+            stream = self._own_stream()
+            current = cuda.current_stream()
+            if current.device_index != stream.device_index:
+                stream.wait_stream(current)
         self.release.record(stream)
         if self._ack_view is not None:
             self._ack_view[self._slot_idx] = self._seq
@@ -1309,6 +1371,9 @@ class KeyedIpcEventPool:
             lambda: IpcEventPoolManaged(size=self.size, stale_after_s=self.stale_after_s)
         )
         self._pools: dict[str, Any] = {}
+        # Keys whose last wait timed out: later waits only check once (timeout 0), so
+        # a stalled consumer costs one bounded wait per stall, not one per message.
+        self._stalled: set[str] = set()
         # Keyed by (pool_key, id(slot_ready_event)) so reclaiming/reusing a slot
         # automatically drops superseded tensor references instead of leaking VRAM.
         self._inflight: dict[tuple[str, int], tuple[tuple[Any, ...], Any]] = {}
@@ -1337,7 +1402,20 @@ class KeyedIpcEventPool:
         wait = getattr(pool, "wait_for_free_slot", None)
         if pool is None or not callable(wait):
             return True
-        return bool(wait(timeout))
+        if key in self._stalled:
+            timeout = 0.0
+        free = bool(wait(timeout))
+        if free:
+            if key in self._stalled:
+                self._stalled.discard(key)
+                logger.info("IPC event pool for %r has a free slot again", key)
+        else:
+            self._stalled.add(key)
+        return free
+
+    def is_stalled(self, key: str) -> bool:
+        """True if the last wait for ``key`` timed out and no slot has been freed since."""
+        return key in self._stalled
 
     def record(
         self,
@@ -1361,6 +1439,10 @@ class KeyedIpcEventPool:
         return event
 
     def drop_key(self, key: str) -> None:
+        self._stalled.discard(key)
+        self._drop_key(key)
+
+    def _drop_key(self, key: str) -> None:
         """Remove the pool and any retained in-flight references for ``key``."""
         self._pools.pop(key, None)
         stale_slots = [slot_key for slot_key in self._inflight if slot_key[0] == key]
@@ -1371,6 +1453,7 @@ class KeyedIpcEventPool:
         """Remove all pools and retained in-flight references whose key ends with ``suffix``."""
         for key in [k for k in self._pools if k.endswith(suffix)]:
             self._pools.pop(key, None)
+        self._stalled = {k for k in self._stalled if not k.endswith(suffix)}
         for slot_key in [sk for sk in self._inflight if sk[0].endswith(suffix)]:
             del self._inflight[slot_key]
 

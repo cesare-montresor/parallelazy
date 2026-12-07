@@ -79,6 +79,7 @@ class ManagerOptions:
     timeout_initialize: float = 30.0
     timeout_debugger_attach: float | None = None
     auto_sync_gpu: bool = False
+    debug_gpu_lifetime: bool = False
 
     def to_manager_kwargs(self) -> dict[str, Any]:
         """Return kwargs accepted directly by `parallelazy.PluginManager(...)`."""
