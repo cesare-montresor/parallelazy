@@ -7,10 +7,12 @@ and topic/environment callbacks.
 """
 
 
+import gc
 import importlib
 import logging
 import os
 import selectors
+import sys
 import threading
 import time
 import traceback
@@ -237,6 +239,8 @@ class PluginWorker:
         self.error_log: list = []
         # Instantiate the plugin
         self.plugin: Plugin | None = None
+        # Set once the stopped plugin is dropped (``_release_plugin``); status then reads STOPPED.
+        self._plugin_released = False
         
         
         self.main_thread: threading.Thread | None = None
@@ -373,14 +377,7 @@ class PluginWorker:
             self._lifecycle.wait_for(lambda: not self._start_in_progress)
 
         self.rpc.wait_for_commands(exclude=(CommandType.PLUGIN_STOP,))
-        woken_subscriptions = self._wake_topic_listeners()
-        with self._lifecycle:
-            self._lifecycle.wait_for(lambda: self._active_callbacks == 0)
-        current_thread = threading.current_thread()
-        for subscription in woken_subscriptions:
-            thread = getattr(subscription, "thread", None)
-            if thread is not None and thread.is_alive() and thread is not current_thread:
-                thread.join(timeout=0.5)
+        self._quiesce_topic_listeners()
 
         try:
             if self.plugin is not None:
@@ -394,11 +391,9 @@ class PluginWorker:
             log=logger,
         )
         release_device_ipc()
+        self._release_plugin()
 
         with self._lifecycle:
-            if self.plugin is not None:
-                self.plugin._is_running = False
-                self.plugin.state = PluginState.STOPPED
             self.did_stop.set()
             if self._stopped is not None:
                 self._stopped.set()
@@ -406,6 +401,48 @@ class PluginWorker:
 
         # Let stop handlers send their responses before closing the channel.
         self.rpc.drain_commands()
+
+    def _quiesce_topic_listeners(self) -> None:
+        """Wake topic listener threads, wait for active callbacks, then join the threads.
+
+        A method of its own so no local reference to the subscriptions (whose callbacks are
+        bound to the plugin) outlives it and keeps the plugin alive past ``_release_plugin``.
+        """
+        woken_subscriptions = self._wake_topic_listeners()
+        with self._lifecycle:
+            self._lifecycle.wait_for(lambda: self._active_callbacks == 0)
+        current_thread = threading.current_thread()
+        for subscription in woken_subscriptions:
+            thread = getattr(subscription, "thread", None)
+            if thread is not None and thread.is_alive() and thread is not current_thread:
+                thread.join(timeout=0.5)
+
+    def _release_plugin(self) -> None:
+        """Drop every reference this worker holds to the stopped plugin, then collect.
+
+        Tensors the plugin received over IPC (e.g. CUDA tensors kept in its state) are freed
+        here, before the stop is confirmed. The manager opens the exit barrier only once every
+        worker has confirmed, so producers are still alive when consumers release, and PyTorch
+        no longer warns that a producer exited before all shared CUDA tensors were released.
+        Topic subscriptions and env callbacks are bound to the plugin, so they go too.
+        """
+        with self._lifecycle:
+            plugin, self.plugin = self.plugin, None
+            self._plugin_released = True
+        if plugin is not None:
+            plugin._is_running = False
+            plugin.state = PluginState.STOPPED
+        self._close_topic_subscriptions()
+        with self._env_subscriptions_lock:
+            self.env_subscriptions.clear()
+        del plugin
+        gc.collect()
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_initialized():
+            try:
+                torch.cuda.ipc_collect()
+            except Exception:
+                logger.debug("torch.cuda.ipc_collect failed during plugin release", exc_info=True)
 
     def _wake_topic_listeners(self) -> list[Subscription]:
         with self._topic_subscribers_lock:
@@ -459,14 +496,8 @@ class PluginWorker:
             self.did_stop.wait()
         return True
 
-    def shutdown(self) -> None:
-        """Clean up resources after lifecycle hooks and accepted RPCs complete."""
-        logger.info("Worker shutting down")
-        self._is_running = False
-        if self.plugin is not None:
-            self.plugin._is_running = False
-            self.plugin.state = PluginState.STOPPED
-
+    def _close_topic_subscriptions(self) -> None:
+        """Close and forget every topic subscription and subscriber (idempotent)."""
         with self._topic_subscribers_lock:
             subscriptions = list(self.topic_subscriptions.values())
             self.topic_subscriptions.clear()
@@ -493,6 +524,16 @@ class PluginWorker:
                     sub.close()
                 except Exception as e:
                     logger.debug("Error closing topic subscriber during shutdown: %s", e)
+
+    def shutdown(self) -> None:
+        """Clean up resources after lifecycle hooks and accepted RPCs complete."""
+        logger.info("Worker shutting down")
+        self._is_running = False
+        if self.plugin is not None:
+            self.plugin._is_running = False
+            self.plugin.state = PluginState.STOPPED
+
+        self._close_topic_subscriptions()
 
         try:
             self.rpc.shutdown()
@@ -1230,7 +1271,10 @@ class PluginWorker:
             num_published = len(self.topic_published)
         num_errors = len(self.error_log)
 
-        state = str(self.plugin.state) if self.plugin is not None else str(PluginState.ERROR)
+        if self.plugin is not None:
+            state = str(self.plugin.state)
+        else:
+            state = str(PluginState.STOPPED if self._plugin_released else PluginState.ERROR)
         is_running = self.plugin.is_running if self.plugin is not None else False
         status = PluginStatus(
             plugin_id=self.plugin_id,
